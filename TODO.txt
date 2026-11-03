@@ -1310,9 +1310,9 @@
 		_Reset_PC must be very quickly strobing low.
 		>> U71 needs to be latched before U70/U127
 		>> U144 also needs latching
+		>>> Even V14.1 with extra guard latches "+MAPU kAPU_Reset_PC | kAPU_SkipIfEQ | kAPU_IDataSelectReg2" still fails!!!
 	* APU: Could buffer the external memory address and data, using drivers, but do not buffer the external write signal.
 		This would capture the data slightly more reliably assuming the memory write positive edge is slightly too early.
-
 
 
 * ProcessBOM.py to warn and remove rows without a stock code.
@@ -1431,4 +1431,10 @@
 			+MAPU_ProcessWordB1
 		}
 		>> There are still very rare palette and sprites2 position corruptions, this is probably down to the cache logic...
-
+	>> APU V14.1, main15.a
+		Working with "; Fixed version, works on real hardware"
+		Seems to be working with new hardware, and 1 (0 based) memory clock setting, and timing slot 0, slot 2
+		"; Old buggy version, doesn't work well on older hardware"
+		Seems to be working with new hardware, and 1 (0 based) memory clock setting, and timing slot 0, slot 2
+		And timing slot 1, slot 2
+		>> So the improved clock instruction schedule buffer guarding does seem to work better...
