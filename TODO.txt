@@ -1438,3 +1438,8 @@
 		Seems to be working with new hardware, and 1 (0 based) memory clock setting, and timing slot 0, slot 2
 		And timing slot 1, slot 2
 		>> So the improved clock instruction schedule buffer guarding does seem to work better...
+	> With the new APU and After Burner intro, rotating ball grid, there are sometimes glitches.
+		This setions reads data from external RAM and sends to the sprites2 hardware while the APU is minimally active updating mode7.
+		* To test, turn off APU and run the ball grid animation.
+		* Run the same busy animation frame data repeatedly, to look for glitches while sending the same frame.
+		* Try altering the APU speed, or external RAM write speed, or slots.
