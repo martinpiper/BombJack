@@ -1248,7 +1248,7 @@
 		> It can be clocked independantly of the main voice rate calculate sample logic.
 		> The final sample volume calculation would then work independantly too...
 
-*** Actually latched the output of the 74273 counters before the demux
+*** Actually latched the output of the 74161 counters before the demux
 	Now LOADOUTPUT = 15.7 microseconds = 63694 Hz
 	Now _clearCalculateSampleInternals = 31.4 microseconds = 31847 Hz
 	> 12500 * 32768 / 31847 = 12861 = 0x323d
