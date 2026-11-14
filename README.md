@@ -248,6 +248,7 @@ At 0x9800 - 0x985f each sprite is described by 4 bytes:
 		* X inv scale (*32)
 		* Sprite stride-1
 	With three 0 bytes terminating the sprite list, and 2040 bytes maximum for the sprite list, this gives a maximum of 185 scaled sprites per frame.
+		Given the entire frame time, that works out to be approximately 185 sprites that are 22x22 pixels in size.
 
 	
 
