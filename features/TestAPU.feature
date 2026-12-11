@@ -47,9 +47,6 @@ Feature: Tests APU design
     Given open file "output\DebugAPUOutput.txt" for reading
     And skip line
     And skip line
-    Then expect the next line to contain "d$00000000"
-    And skip line
-    And skip line
     And skip line
     Then expect the next line to contain "d$00000000"
     And skip line

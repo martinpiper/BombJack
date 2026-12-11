@@ -1464,5 +1464,8 @@
 	* New APU also seems to be interfering with video board start, even though the video board reset isn't enabled (on the DIP switch) to clear the display enable...
 		> The RGBHV signals don't seem to be active
 		>> The new APU should be clearing the execution state and not reading anything from the first instruction memory location, but it still might be?
+			> Yes, U74 which controls the active low LATCHINSTR, PCINCR, _MEWRSLOT* is cleared on reset which produces all sorts of interfering signals during reset
+				Instead on the end of reset it should just clock the output of the previous demux and not be enabled during reset. Replace with 74374
+			> Also U140 should always be enabled, since disabling it on _reset activates _MEWR
 	* C:\Work\BombJack\V9.4\APU - Routed.pdsprj
 		
