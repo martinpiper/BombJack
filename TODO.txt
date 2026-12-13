@@ -1253,7 +1253,8 @@
 	Now _clearCalculateSampleInternals = 31.4 microseconds = 31847 Hz
 	> 12500 * 32768 / 31847 = 12861 = 0x323d
 	>> Also added LoadFinalOutputSample for the final latch U2 after volume, which is the same signal as the previous latch U16 for the result before volume
-	
+>>>*** New V13.3 board works! Note the different rate: kAudio3SampleRate_12500HzV13_3 = 0x323d
+	Also note new syntax: Given a new audio3_13_3 2 expansion
 	
 	
 
