@@ -985,6 +985,7 @@
 		Sprites
 		Sprites4
 		BackgroundRGB
+		Audio1
 
 
 
@@ -1284,5 +1285,6 @@
 	> Add extra RAMBANK after VOICEACTIVEMASK for AUDA16..19
 		>> TODO: Emulation would need to add this functionality to match intended hardware
 	> Add DIPSW for _EXTCS8000 selection to _AUDREGSel
-	
+	> Update EBBS selection logic with added VoiceIsActive check
+
 	
