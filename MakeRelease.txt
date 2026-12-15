@@ -35,6 +35,7 @@
 	V11.1	BackgroundRGB	50th		6			All					GND VCC GND VCC GND GND
 	V11.1	Chars			50th		6			Top, I3, I4,BOT		GND VCC GND VCC GND GND
 				>> Depending on auto-place the VIAx DRC rooms might need to be made smaller
+	V10.0	Audio			50th		8			Change I4 VCC = Signal and edit layer pairs				"C:\Work\BombJack\V10.0\Audio V10.0 Routed.pdsprj"
 
 
 
