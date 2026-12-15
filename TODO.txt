@@ -1277,4 +1277,5 @@
 	@Demo1 plays music, and enabling "And enable video display bus debug output" will output to ..\C64\VideoHardware\target\debugData.txt
 	Using that output in VSMDD2 with C:\Work\BombJack\AudioPlay.bat produces good sound.
 	> Create new TestAudio1Demo1debugData.txt which lasts for "; Frame 2593" which is roughly 43 seconds
+	VSMDD5 also captures at 100kHz, AudioPlayFixedRate.bat uses this. This validates that the timing of the logic will be unchanged by any clock stablisation work.
 	
