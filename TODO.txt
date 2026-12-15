@@ -1280,3 +1280,5 @@
 	VSMDD5 also captures at 100kHz, AudioPlayFixedRate.bat uses this. This validates that the timing of the logic will be unchanged by any clock stablisation work.
 		Expected output data: "C:\Work\BombJack\testdata\TestAudio1Demo1debugData_DebugAudioOutput100KHz.txt"
 			"C:\Program Files\TortoiseSVN\bin\TortoiseMerge.exe" /base:"C:\Work\BombJack\testdata\TestAudio1Demo1debugData_DebugAudioOutput100KHz.txt" /mine:"C:\Work\BombJack\output\DebugAudioOutput100KHz.txt"
+	> Single RAM IS62C10248AL (U65) replaces the 8 x 8KB RAMs
+	
