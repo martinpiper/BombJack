@@ -1281,4 +1281,5 @@
 		Expected output data: "C:\Work\BombJack\testdata\TestAudio1Demo1debugData_DebugAudioOutput100KHz.txt"
 			"C:\Program Files\TortoiseSVN\bin\TortoiseMerge.exe" /base:"C:\Work\BombJack\testdata\TestAudio1Demo1debugData_DebugAudioOutput100KHz.txt" /mine:"C:\Work\BombJack\output\DebugAudioOutput100KHz.txt"
 	> Single RAM IS62C10248AL (U65) replaces the 8 x 8KB RAMs
-	
+	> Add extra RAMBANK after VOICEACTIVEMASK for AUDA16..19
+		>> TODO: Emulation would need to add this functionality to match intended hardware
