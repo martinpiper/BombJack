@@ -1271,3 +1271,9 @@
 			> Also U140 should always be enabled, since disabling it on _reset activates _MEWR
 	* C:\Work\BombJack\V9.4\APU - Routed.pdsprj
 		
+		
+		
+* Audio1.pdsprj update work
+	@Demo1 plays music, and enabling "And enable video display bus debug output" will output to ..\C64\VideoHardware\target\debugData.txt
+	Using that output in VSMDD2 with C:\Work\BombJack\AudioPlay.bat produces good sound.
+	
