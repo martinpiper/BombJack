@@ -1286,5 +1286,5 @@
 		>> TODO: Emulation would need to add this functionality to match intended hardware
 	> Add DIPSW for _EXTCS8000 selection to _AUDREGSel
 	> Update EBBS selection logic with added VoiceIsActive check
-
+	> Add demux clock latches
 	
