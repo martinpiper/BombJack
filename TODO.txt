@@ -1283,3 +1283,6 @@
 	> Single RAM IS62C10248AL (U65) replaces the 8 x 8KB RAMs
 	> Add extra RAMBANK after VOICEACTIVEMASK for AUDA16..19
 		>> TODO: Emulation would need to add this functionality to match intended hardware
+	> Add DIPSW for _EXTCS8000 selection to _AUDREGSel
+	
+	
