@@ -36,6 +36,7 @@
 	V11.1	Chars			50th		6			Top, I3, I4,BOT		GND VCC GND VCC GND GND
 				>> Depending on auto-place the VIAx DRC rooms might need to be made smaller
 	V10.0	Audio			50th		8			Change I4 VCC = Signal and edit layer pairs				"C:\Work\BombJack\V10.0\Audio V10.0 Routed.pdsprj"
+	V14.2	APU				50th		8			Change I4 VCC = Signal and edit layer pairs				
 
 
 
@@ -65,7 +66,7 @@
 		Uncheck box: Full CSV
 		Press CSV button ("CSV" document icon)
 		
->		Use: C:\Work\BombJack\ProcessBOM.py <file path for BOM csv file)
+>		Use: python C:\Work\BombJack\ProcessBOM.py <file path for BOM csv file)
 		
 	Menu->Output->Generate Pick and Place File
 		Metric (check Units: mm)
@@ -73,7 +74,7 @@
 		File format: CSV
 		Export, append " - PNP" suffix
 		
->		Use: C:\Work\BombJack\ProcessCentroid.py "C:\work\BombJack\WithDecouplingOrientation_Base Design.csv" <file path for PNP csv file>
+>		Use: python C:\Work\BombJack\ProcessCentroid.py "C:\work\BombJack\WithDecouplingOrientation_Base Design.csv" <file path for PNP csv file>
 
 	Menu->Output->Generate Gerber
 		https://www.pcbway.com/blog/PCB_Layout_Software/How_to_generate_Gerber_files_from_Proteus.html
