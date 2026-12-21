@@ -6382,3 +6382,47 @@ All layouts now use V3.1
 			Done: Will need a -CAP variant - SOIC127P786X210-24N-CAP
 				** Note power pins
 	>> These were already updated to 6264s
+
+
+
+* Debugging APU startup: After getting new RGB565 video, the APU hardware tests, the THO 74LS with bodge wires:
+	Using the fastest clock rate, VIDCLK, with the new or old video board, is very unreliable with Demo6a/b/c but it used to work before. None of the rasters happen, the screen doesn't scroll etc. The scaled sprites animate but they are using the CPU.
+	Switching to the next slower clock rate, VIDCLK/2, the startup is reliable.
+	However demo7 with the multiplexed APU sprites was more reliable, but would sometimes get stuck in a fail to start APU state (especially after demo6) with the fastest clock rate, the slower clock rate is reliable.
+	Demo13 will start OK with faster and slow cock rate
+	>> Debugging more:
+		main6b.a
+		If this:
+			jsr DisplayScreen
+			jsr APU_Enable
+		Is changed to wait a VBlank before enabling the APU:
+			jsr DisplayScreen
+			jsr Video_WaitVBlank
+			jsr APU_Enable
+		Then the startup is reliable at the faster clock rate.
+	> Question is why? Is the APU getting stuck waiting for something?
+		Is it getting confused waiting for VIDCLK to start?
+	>> Older version, fixed in newer version
+
+
+
+
+* Not a bug: Check mode7 with Demo14 background. Regularly spaced spurious pixels were spotted in simulation when running After Burner.
+	Might be carry timing related?
+	Gets worse with rotation, especially debugold00001095.bmp
+	Using "C:\temp\AfterBurnerdebugData.txt"
+	* Isolate the frame data to reproduce and debug mode7
+	>> These were both captured from the emulator, and trimmed by hand a bit
+	>> One is bugged, the other is not. 
+	> "C:\temp\AfterBurnerdebugDataMode7NoBug.txt"
+	> "C:\temp\AfterBurnerdebugDataMode7Bugged.txt"
+	>> The transform in NoBug is used in Bugged and is still shows problems.
+	> There must be some difference in the files...
+	> Caused by the APU memory coinciding with the Vectors layer. So the vectors was rendering spurious APU data. Sigh.
+	>> Fix is to use: d$a2020120
+		This turns off the vectors layer
+
+
+
+* APU: Consider updating the memory so that much more data and code can be sent
+	As above "it would be possible to use the control register"
