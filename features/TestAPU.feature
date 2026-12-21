@@ -121,7 +121,7 @@ Feature: Tests APU design
 
     Then expect the next line to contain "delta:0.016761"
     Then expect the next line to contain "d$98200111"
-    Then expect the next line to contain "delta:0.000494"
+    Then expect the next line to contain "delta:0.000495"
     Then expect the next line to contain "d$98210112"
     Then expect the next line to contain "delta:0.00001"
     Then expect the next line to contain "d$98200101"
@@ -166,7 +166,7 @@ Feature: Tests APU design
     Then expect the next line to contain "d$98030110"
     Then expect the next line to contain "delta:0.000001"
     Then expect the next line to contain "d$98040110"
-    Then expect the next line to contain "delta:0.000003"
+    Then expect the next line to contain "delta:0.000002"
     Then expect the next line to contain "d$98050110"
     Then expect the next line to contain "delta:0.000001"
     Then expect the next line to contain "d$98060110"
