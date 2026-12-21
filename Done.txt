@@ -6426,3 +6426,9 @@ All layouts now use V3.1
 
 * APU: Consider updating the memory so that much more data and code can be sent
 	As above "it would be possible to use the control register"
+
+
+
+* Executed APU checks: "For APU validation when running @Demo6"
+	Including memory reconciliation
+	And video output looks good with APU originated data, including at the slightly longer instruction schedule
