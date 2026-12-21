@@ -540,38 +540,6 @@
 
 
 
-* Plastic (PDIP) 6116 (6116SA20TDB) 2Kx8 SRAM 20ns is going end of life
-	EoL notice: https://www.mouser.sg/ProductDetail/IDT/6116SA20TPGI?qs=sGAEpiMZZMt9mBA6nIyysK6VW3GrAnba45Kc6Apw0Go%3D
-	https://www.renesas.com/us/en/products/memory-logic/srams/asynchronous-srams
-	https://www.renesas.com/us/en/products/memory-logic/srams/asynchronous-srams?field-organization=2K%20x%208&method-field-organization=OR
-	The ceramic (CDIP) parts however (search for A20) are still continued
-	https://www.renesas.com/us/en/products/memory-logic/srams/asynchronous-srams/5962-89690-50v-2k-x-8-asynchronous-static-ram
-	All sizes https://www.mouser.sg/c/semiconductors/memory-ics/sram/?interface%20type=Parallel&mounting%20style=Through%20Hole&organization=1%20k%20x%208%7C~2%20k%20x%208%7C~4%20k%20x%208%7C~8%20k%20x%208%7C~16%20k%20x%208&supply%20voltage%20-%20max=5.5%20V
-	** 16k https://www.mouser.sg/c/semiconductors/memory-ics/sram/?interface%20type=Parallel&memory%20size=16%20kbit&mounting%20style=Through%20Hole&organization=1%20k%20x%208%7C~2%20k%20x%208%7C~4%20k%20x%208%7C~8%20k%20x%208%7C~16%20k%20x%208&supply%20voltage%20-%20max=5.5%20V
-	** 20ns https://www.mouser.sg/c/semiconductors/memory-ics/sram/?access%20time=20%20ns&interface%20type=Parallel&memory%20size=16%20kbit&mounting%20style=Through%20Hole&organization=1%20k%20x%208%7C~2%20k%20x%208%7C~4%20k%20x%208%7C~8%20k%20x%208%7C~16%20k%20x%208&supply%20voltage%20-%20max=5.5%20V&sort=access%20time
-	** 16 kbit and 64 kbit alternatives: https://www.mouser.sg/c/semiconductors/memory-ics/sram/?access%20time=15%20ns~~55%20ns&interface%20type=Parallel&mounting%20style=Through%20Hole&organization=2%20k%20x%208~~8%20k%20x%208&instock=y&rp=semiconductors%2Fmemory-ics%2Fsram%7C~Access%20Time%7C~Organization
-	*** At this point it might be better to just use 20ns 64 kbit everywhere?
-	>> There is a 15ns 64 kbit narrow (skinny) PDIP-28 option which is cheaper: https://www.mouser.sg/ProductDetail/Alliance-Memory/AS7C164A-15PCN?qs=Y%252BBGkTaltXsac5EeiguTUw%3D%3D
-	>>> Perhaps email Renesas Electronics and Alliance Memory to check on how long their options are likely to be around?
-		https://twitter.com/MartinPiper/status/1594159150476382211?s=20&t=QVV1iCGXh-cPtiAvdJ43ow
-	>> Last APU build from PCBWay used: 6116LA20TPG
-		LA=Battery backup option
-		SA=No battery option
-		Replace with one of the following:
-		https://www.mouser.sg/ProductDetail/Renesas-Electronics/6116SA20TPG?qs=JcGQCygHkIYbYYjhCwPjqQ%3D%3D
-		https://www.mouser.sg/ProductDetail/Renesas-Electronics/6116LA20TPGI?qs=GVScuG1d83j4PLGc6sWfNQ%3D%3D
-		https://www.mouser.sg/ProductDetail/Renesas-Electronics/6116LA20TPG?qs=SmUuHNCnblrwZH5u1F5zAw%3D%3D
-	>> The above TPG are also end of life. Will probably need to use SO parts:
-		https://www.mouser.sg/ProductDetail/Renesas-Electronics/6116SA15SOG8?qs=JcGQCygHkIaMnzDF8w351A%3D%3D
-			Part number: 6116SA15SOG8
-			Using this footprint? SOIC127P786X210-24N
-			Done: Will need a -CAP variant - SOIC127P786X210-24N-CAP
-				** Note power pins
-			
-		
-
-
-
 
 * Sprites : Perhaps with the much faster option 15ns 64 kbit narrow (skinny) PDIP-28 (due to: "(6116SA20TDB) 2Kx8 SRAM 20ns is going end of life")
 	* There is maybe an option for over clocking the sprite scanline calculation just like the scaled sprites2 layer does?
