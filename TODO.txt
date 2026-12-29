@@ -1205,3 +1205,20 @@
 	> Add demux clock latches
 	> Now V10.0 layout
 	>> "C:\Work\BombJack\V10.0\Audio V10.0 Routed.pdsprj"
+
+
+
+* SDFCheck tool:
+	Generate SDF with Tools->Netlist Compiler->"logical", "whole design", "flatten", "SDF":
+	python3 sdfcheck.py audit APU-Old-logical.SDF
+	python3 sdfcheck.py audit APU-Old-logical.SDF --bom "Bill Of Materials APU - Routed.csv"
+	python3 sdfcheck.py compare old-physical.SDF new-physical.SDF
+	python3 sdfcheck.py audit APU-Old-logical.SDF --all-loads
+	python3 sdfcheck.py audit APU-Old-logical.SDF --switch DSW1=2 --switch DSW3=1,7 --switch DSW4=3
+	python3 sdfcheck.py audit APU-Old-logical.SDF --json > audit.json
+	python3 sdfcheck.py selftest
+
+	python3 "C:\work\BombJack\SDFCheck\sdfcheck.py" audit c:\temp\APU-logical.SDF --bom "C:\work\BombJack\V14.2\Bill Of Materials APU V14.2 Routed.csv"
+
+
+* APU and other models: There does need to be some ns timing variation for the debug memory bus driver.
