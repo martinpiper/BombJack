@@ -1228,6 +1228,9 @@
 	python3 c:\work\BombJack\SDFCheck\sdfcheck.py timing "c:\work\BombJack\V14.2\APU V14.2 Routed.pdsprj"
 	cd /d C:\Work\BombJack\V14.2
 	python3 ..\sdfcheck\sdfcheck.py timing "APU V14.2 Routed.pdsprj" --clock-mhz 12 --velocity 150 --slow-velocity 140 --fast-velocity 172 --review-skew-ns 1 --warning-skew-ns 2
+	python3 "C:\work\BombJack\SDFCheck\sdfcheck.py" compare "C:\work\BombJack\V14.0\APU - Routed.pdsprj" "C:\work\BombJack\V14.2\APU V14.2 Routed.pdsprj"
+	python3 "C:\work\BombJack\SDFCheck\sdfcheck.py" timing "C:\work\BombJack\V14.2\APU V14.2 Routed.pdsprj"
+
 
 
 
