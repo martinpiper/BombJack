@@ -1209,6 +1209,7 @@
 
 
 * SDFCheck tool:
+	Can check for fanout, async combinatorial logic, signal timing from routed layout...
 	Generate SDF with Tools->Netlist Compiler->"logical", "whole design", "flatten", "SDF":
 	python3 sdfcheck.py audit APU-Old-logical.SDF
 	python3 sdfcheck.py audit APU-Old-logical.SDF --bom "Bill Of Materials APU - Routed.csv"
@@ -1217,8 +1218,17 @@
 	python3 sdfcheck.py audit APU-Old-logical.SDF --switch DSW1=2 --switch DSW3=1,7 --switch DSW4=3
 	python3 sdfcheck.py audit APU-Old-logical.SDF --json > audit.json
 	python3 sdfcheck.py selftest
-
+	python sdfcheck.py timing "APU V14.2 Routed.pdsprj"
+	python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --all-paths
+	python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --clock-mhz 12 --velocity 150 --slow-velocity 140 --fast-velocity 172 --review-skew-ns 1 --warning-skew-ns 2
+	python sdfcheck.py timing new.pdsprj --compare old.pdsprj
+	python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --json > timing.json
+	
 	python3 "C:\work\BombJack\SDFCheck\sdfcheck.py" audit c:\temp\APU-logical.SDF --bom "C:\work\BombJack\V14.2\Bill Of Materials APU V14.2 Routed.csv"
+	python3 c:\work\BombJack\SDFCheck\sdfcheck.py timing "c:\work\BombJack\V14.2\APU V14.2 Routed.pdsprj"
+	cd /d C:\Work\BombJack\V14.2
+	python3 ..\sdfcheck\sdfcheck.py timing "APU V14.2 Routed.pdsprj" --clock-mhz 12 --velocity 150 --slow-velocity 140 --fast-velocity 172 --review-skew-ns 1 --warning-skew-ns 2
+
 
 
 * APU and other models: There does need to be some ns timing variation for the debug memory bus driver.

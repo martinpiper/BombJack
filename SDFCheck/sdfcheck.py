@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MegaWang SDF checker, v2.0. Python 3.10+, standard library only.
+"""MegaWang SDF checker, v2.1. Python 3.10+, standard library only.
 
 Audit a LOGICAL export or native Proteus project, with optional routed BOM:
   python sdfcheck.py audit APU.pdsprj
@@ -8,6 +8,12 @@ Audit a LOGICAL export or native Proteus project, with optional routed BOM:
   python sdfcheck.py audit APU-Old-logical.SDF --bom "Bill Of Materials APU - Routed.csv"
   python sdfcheck.py audit APU-Old-logical.SDF --switch DSW3=1,7 --all-loads
   python sdfcheck.py audit APU-Old-logical.SDF --json > report.json
+
+Routed timing (experimental native layout parser):
+  python sdfcheck.py timing "APU V14.2 Routed.pdsprj"
+  python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --all-paths
+  python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --json > timing.json
+  python sdfcheck.py timing new.pdsprj --compare old.pdsprj
 
 Compare native projects and/or logical exports; two physical exports still supported:
   python sdfcheck.py compare old.pdsprj new.pdsprj --hardware-only
@@ -20,7 +26,7 @@ Validate native parsing against matching exports:
   python sdfcheck.py selftest --project APU.pdsprj --logical-sdf APU-logical.SDF --physical-sdf APU-physical.SDF
 
 Native format support: Proteus RELEASE 902 / FILEVER 917 (CDB version 9).
-Read-only, version-gated. Logical rather than routed-track connectivity.
+Read-only, version-gated. Logical audit; optional layout track timing report.
 Native project input obtains direction from embedded device definitions,
 stock codes from component properties, and placed package references from
 validated ROOT.LYT package ID/footprint/reference records. Debug/virtual
@@ -36,7 +42,8 @@ The audit is a static, DC worst-case check and structural timing review, NOT a
 simulation or a timing sign-off. Physical exports are supported for revision
 comparison, not pin-function audit. Net numbers (#nnnnn) are not identities.
 No actual bus contention proof, analogue loading, metastability probability,
-clock-skew calculation, timing closure, or logic-family compatibility check.
+timing closure, or logic-family compatibility check. Optional routed timing is
+a geometric shortest-path estimate, not a static timing sign-off.
 Unmodelled loads and off-board connections are reported as incomplete budgets.
 
 Current magnitudes are in mA (both high and low). Values are based on TI
@@ -54,6 +61,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
+import heapq
 import re
 import sys
 import struct
@@ -65,7 +74,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "2.0"
+VERSION = "2.1"
 # Profiles use low/high current magnitudes. Pattern matches logical pin spelling.
 # Source references: TI SN74LS00/04/08/10/11/20/32/74A/85/138/139A/153/157/
 # 161A/164/244/251/273/283/373/682, recommended operating and electrical tables.
@@ -1495,6 +1504,46 @@ def selftest():
             self.assertEqual(diff["omitted_format_pins"],["U1.GND"])
             reference.nets["M"]=[Pin("U1","IP","B")]
             self.assertTrue(compare(native,reference)["changed"])
+        def test_routed_branch_via_and_layer_isolation(self):
+            p=lambda ref,xy,through=False:dict(ref=ref,pin="1",xy=xy,through=through)
+            # 10 mm top, branching at 4 mm; 4 mm on inner layer via.
+            # A crossing 4 mm track on another layer must remain isolated.
+            u=LAYOUT_UNITS_PER_MM
+            tracks=[(0,[(0,0),(10*u,0)]),(0,[(4*u,0),(4*u,3*u)]),
+                    (2,[(10*u,0),(10*u,4*u)]),(3,[(2*u,1*u),(6*u,1*u)])]
+            pads=[p("A",(0,0)),p("B",(4*u,3*u)),p("C",(10*u,4*u),True),
+                  p("D",(6*u,1*u),True)]
+            g,e,total,stubs=route_graph("N",tracks,[(10*u,0)],pads)
+            d=route_distances(g,e["A","1"][0],150.,.01)
+            self.assertAlmostEqual(total,21.)
+            self.assertAlmostEqual(d[e["B","1"][0]][1],7.)
+            self.assertAlmostEqual(d[e["C","1"][0]][1],14.)
+            self.assertEqual(d[e["C","1"][0]][2],2)
+            self.assertNotIn(e["D","1"][0],d)
+            # An exact mid-segment termination is split into two paths.
+            route_add(g,e["B","1"][0],e["D","1"][0],contacts=1)
+            d=route_distances(g,e["A","1"][0],150.,.01)
+            self.assertEqual(d[e["D","1"][0]][3],1)
+        def test_routed_track_record_names_and_format(self):
+            def via(name,xy):
+                n=name.encode()
+                return (b"\xff\xff"+bytes(5)+b"\x80"+struct.pack("<HBii",76,2,*xy)+
+                        bytes(11)+b"\xff"*4+struct.pack("<IH",1,len(n))+n)
+            def track(name,layer,pts):
+                n=name.encode()
+                h=struct.pack("<IB",len(pts)-1,layer)+bytes(14)+bytes.fromhex("0001000000010000")
+                return h+b"".join(struct.pack("<ii",*p) for p in pts)+b"\xff"*4+b"\0"+struct.pack("<H",len(n))+n
+            b=b"PCB LAYOUT FILE\x1a"+bytes(8)+via("V",(1,2))+track("A",0,[(0,0),(1,2)])+bytes(4)+track("B",2,[(1,2),(4,5)])+bytes(20)
+            v,t=layout_routes(b)
+            self.assertEqual(v,[("V",(1,2))])
+            self.assertEqual(t,[("A",0,[(0,0),(1,2)]),("B",2,[(1,2),(4,5)])])
+            with self.assertRaises(FormatError):layout_routes(b[:-25]+b"broken")
+        def test_routed_revision_diff(self):
+            def r(mm):
+                return dict(project=str(mm),nets=[dict(drivers=[dict(paths=[dict(source="A.1",receiver="B.2",
+                    net="N",length_mm=mm,delay_ns=mm/150,layer_transitions=0,switch_contacts=0)])])])
+            self.assertEqual(compare_routed_timing(r(10),r(10))["changed_paths"],[])
+            self.assertEqual(compare_routed_timing(r(10),r(160))["changed_paths"][0]["delta_ns"],1.)
         def test_nc(self):
             p={"X":Part("X","74161","",{})}
             a=SDF("a",p,{"{NC}":[Pin("X","IP","1"),Pin("X","IP","2")]},{},"physical",[])
@@ -1561,6 +1610,533 @@ def validate_native_fixture(project, logical=None, physical=None, bom_path=None,
     return 0 if ok else 1
 
 
+# The layout reader below is intentionally restricted to the observed
+# Proteus 9.02 / 917 layout structure. Coordinates are in 10 nm units
+# (127000 units = 1.27 mm, checked against SOIC127 footprint pitch).
+LAYOUT_UNITS_PER_MM = 100000
+LAYOUT_LAYERS = (0, 2, 3, 4, 5, 6, 15)
+ROUTE_CONTROL = re.compile(r"CLK|CLOCK|PCINCR|LATCHINSTR|RESET|FLUSHCACHE|MEWR|MEMWRITE|WRITEPULSE|WRITESLOT|NEXTINSTR|INTERCEPTBUS|PASSTHROUGH|LATCHEDWRITEDESIRED", re.I)
+
+
+def layout_u16(data, pos):
+    return struct.unpack_from("<H", data, pos)[0]
+
+
+def layout_u32(data, pos):
+    return struct.unpack_from("<I", data, pos)[0]
+
+
+def layout_xy(data, pos):
+    return struct.unpack_from("<ii", data, pos)
+
+
+def layout_footprint(data, footprint):
+    """Read ordered footprint pad labels and reference coordinates."""
+    f = footprint.encode("cp1252")
+    ends = [m.end() for m in re.finditer(re.escape(struct.pack("<H", len(f))+f), data)
+            if data[m.end()+21:m.end()+25] == b"\x01\x00\x95\x03"]
+    require(len(ends) == 1, f"Layout: cannot uniquely locate {footprint} definition")
+    q = ends[0]
+    count = layout_u32(data,q+25)
+    end = data.index(b";PAD STYLES\n",q)
+    end2 = data.index(b";TRACE STYLES",end)
+    styles = [x.split(b",")[0] for x in data[end+12:end2].splitlines() if b"," in x]
+    require(0 < count < 10000 and styles and end-q < 1000000,
+            f"Layout: unsupported footprint definition {footprint}")
+    # Pin label is a fixed eight-byte field immediately before the style
+    # name; previous 24 bytes hold position and other pad attributes.
+    pattern = rb"(?:" + b"|".join(map(re.escape, sorted(styles,key=len,reverse=True))) + rb")\x00"
+    pads = []
+    for m in re.finditer(pattern,data[q:end]):
+        off = q+m.start()
+        label = data[off-8:off].split(b"\0")[0]
+        if re.fullmatch(rb"[A-Za-z0-9_+.-]+",label):
+            pads.append((label.decode("ascii"),layout_xy(data,off-32)))
+    require(len(pads)==count,f"Layout: {footprint} expected {count} pads, decoded {len(pads)}")
+    return pads
+
+
+def layout_package_pads(data, ref, package, definition):
+    f, r = package["footprint"].encode("cp1252"),ref.encode("cp1252")
+    marker=struct.pack("<IH",package["id"],len(f))+f+b"\xff"+struct.pack("<I",len(r))+r
+    require(data.count(marker)==1,f"Layout: missing or ambiguous {ref}")
+    a=data.index(marker)+len(marker)
+    q=data.index(b"PART VALUE\0",a)+11
+    require(q-a < 4096, f"Layout: unsupported component text record {ref}")
+    count=layout_u32(data,q+4)
+    require(data[q:q+4]==bytes(4) and count==len(definition),f"Layout: inconsistent pad count for {ref}")
+    i=q+8
+    pads=[]
+    for label,_ in definition:
+        flags=data[i:i+8]
+        require(flags in (bytes(8),b"\xff\xff"+bytes(5)+b"\x80"),
+                f"Layout: unsupported pad layer mask for {ref}.{label}")
+        n=layout_u32(data,i+34)
+        require(n in (0,1),f"Layout: unsupported pad net count for {ref}.{label}")
+        if n:
+            l=layout_u16(data,i+38)
+            require(0<l<1024 and i+40+l<=len(data), "Layout: invalid pad net name length")
+            name=data[i+40:i+40+l].decode("cp1252")
+            end=i+40+l
+        else:
+            name=""
+            end=i+38
+        pads.append(dict(ref=ref,pin=label,net=name,xy=layout_xy(data,i+11),
+                         through=flags[:2]==b"\xff\xff"))
+        i=end
+    # Rigid transform check independent of rotation, including repeated
+    # pad numbers for built-in decoupling capacitors. Reject wrong order.
+    for j,p in enumerate(pads):
+        for k in range(j):
+            require(abs(math.dist(p["xy"],pads[k]["xy"])-
+                        math.dist(definition[j][1],definition[k][1])) <= 5,
+                    f"Layout: footprint/placed pad geometry mismatch for {ref}")
+    return pads
+
+
+def layout_routes(data):
+    """Recover the via block followed by layer-ordered track polylines.
+    The net name follows (not precedes) the point array of each track.
+    For the observed version, vias have an explicit all-layer mask.
+    Fail closed if there is no recognisable via/route table.
+    """
+    require(data.startswith(b"PCB LAYOUT FILE\x1a"),"Unsupported layout signature")
+    vias=[]
+    for m in re.finditer(rb"\xff\xff\x00{5}\x80..\x02",data,re.S):
+        i=m.start()
+        if data[i+30:i+38]!=b"\xff"*4+b"\x01\0\0\0":
+            continue
+        l=layout_u16(data,i+38)
+        n=data[i+40:i+40+l]
+        if 0<l<1024 and len(n)==l and re.fullmatch(rb"[ -~]+",n):
+            vias.append((n.decode("ascii"),layout_xy(data,i+11),i,i+40+l))
+    require(vias,"No supported routed via/track table (unrouted or unsupported layout); no timing estimate")
+    prefix=data[vias[0][2]-4:vias[0][2]]
+    require(all(a[3]+4==b[2] and data[a[3]:b[2]]==prefix for a,b in zip(vias,vias[1:])),
+            "Layout: non-contiguous/unsupported via table")
+    i=vias[-1][3]
+    # trailing zeros are format layer terminators. Limit nonterminal
+    # skipped words; all other bytes must decode as track records.
+    records=[]
+    last_nonzero=len(data.rstrip(b"\0"))
+    skipped=0
+    while i<last_nonzero:
+        n=layout_u32(data,i)
+        if n==0:
+            i+=4
+            skipped+=1
+            require(skipped<=32,"Layout: unsupported inter-layer delimiter")
+            continue
+        skipped=0
+        h=data[i:i+27]
+        require(len(h)==27,"Layout: truncated track header")
+        layer=h[4]
+        end=i+27+8*(n+1)
+        require(0<n<100000 and layer in LAYOUT_LAYERS and
+                h[19:]==bytes.fromhex("0001000000010000") and
+                data[end:end+5]==b"\xff"*4+b"\0",
+                f"Layout: unknown track record at 0x{i:x}; no timing estimate")
+        l=layout_u16(data,end+5)
+        name=data[end+7:end+7+l]
+        require(0<l<1024 and len(name)==l and re.fullmatch(rb"[ -~]+",name),
+                "Layout: invalid track net name")
+        pts=list(struct.iter_unpack("<ii",data[i+27:end]))
+        records.append((name.decode("ascii"),layer,pts))
+        i=end+7+l
+    require(records and all(LAYOUT_LAYERS.index(a[1])<=LAYOUT_LAYERS.index(b[1])
+                           for a,b in zip(records,records[1:])),
+            "Layout: no tracks or unexpected layer order")
+    return [(n,p) for n,p,_,_ in vias],records
+
+
+def route_add(graph,a,b,length=0.0,vertical=0,contacts=0):
+    if a==b:
+        return
+    w=(length,vertical,contacts)
+    graph[a].append((b,w))
+    graph[b].append((a,w))
+
+
+def route_on_segment(p,a,b):
+    # Exact integer coordinates: no tolerance-based accidental shorts.
+    x,y=p; ax,ay=a; bx,by=b
+    return ((x-ax)*(by-ay)==(y-ay)*(bx-ax) and
+            min(ax,bx)<=x<=max(ax,bx) and min(ay,by)<=y<=max(ay,by))
+
+
+def route_graph(net,tracks,vias,pads):
+    """A layer-aware graph for one net. Split traces at all exact vertices,
+    pads and via centres lying on the segment; do not join crossings on
+    different layers absent an explicit plated hole. No plane/pour model.
+    """
+    graph=defaultdict(list)
+    layers=defaultdict(set)
+    points=defaultdict(set)
+    for layer,pts in tracks:
+        for p in pts:
+            points[layer].add(p)
+            layers[p].add(layer)
+    through=set(vias) | {p["xy"] for p in pads if p["through"]}
+    # Include candidate junctions on every routed layer for a plated hole,
+    # and on top only for surface-mount component pads.
+    common=through
+    for layer in LAYOUT_LAYERS:
+        points[layer].update(common)
+    points[0].update(p["xy"] for p in pads if not p["through"])
+    def vertex(layer,p):
+        return (net,layer,*p)
+    edges=set()
+    for layer,pts in tracks:
+        for a,b in zip(pts,pts[1:]):
+            if a==b:
+                continue
+            split=sorted((p for p in points[layer] if route_on_segment(p,a,b)),
+                         key=lambda p:(p[0]-a[0])**2+(p[1]-a[1])**2)
+            for p,q in zip(split,split[1:]):
+                x,y=vertex(layer,p),vertex(layer,q)
+                e=tuple(sorted((x,y)))
+                if e not in edges:
+                    route_add(graph,x,y,math.dist(p,q)/LAYOUT_UNITS_PER_MM)
+                    edges.add(e)
+                layers[p].add(layer); layers[q].add(layer)
+    for p in through:
+        # Direct barrel connections between incident layers. Model a
+        # transition as one optional configured delay; not a measured z.
+        ls=sorted(layers.get(p,set()) | ({0} if any(x["xy"]==p and x["through"] for x in pads) else set()))
+        for j,l in enumerate(ls):
+            for k in ls[:j]:
+                route_add(graph,vertex(l,p),vertex(k,p),vertical=1)
+    endpoints=defaultdict(list)
+    for p in pads:
+        v=vertex(0,p["xy"])
+        graph[v]  # isolated pad remains an explicit unreachable endpoint
+        endpoints[(p["ref"],p["pin"])].append(v)
+    # Detect simple open-ended centreline branches. Do not call loaded
+    # receiver branches "open stubs"; their terminations are not modelled.
+    terminal={v for vv in endpoints.values() for v in vv}
+    stubs=[]
+    for v,adj in graph.items():
+        if len(adj)!=1 or v in terminal or v[2:] in through:
+            continue
+        start=v; previous=None; current=v; length=0.
+        while True:
+            choices=[(w,cost) for w,cost in graph[current] if w!=previous]
+            if len(choices)!=1:break
+            nxt,(ll,vertical,contacts)=choices[0]
+            if vertical or contacts:break
+            length+=ll
+            previous,current=current,nxt
+            if current in terminal or current[2:] in through or len(graph[current])!=2:break
+        if length>=0.5:
+            stubs.append(dict(layer=start[1],end_xy_mm=[x/LAYOUT_UNITS_PER_MM for x in start[2:]],
+                              length_mm=round(length,4)))
+    total=sum(math.dist(a[2:],b[2:])/LAYOUT_UNITS_PER_MM for a,b in edges)
+    return graph,endpoints,total,stubs
+
+
+def route_distances(graph,source,velocity,via_delay):
+    """Shortest nominal-delay path; track distance, layer transitions and
+    switch contacts carried alongside the delay for reproducible reporting."""
+    best={source:(0.0,0.0,0,0)}
+    queue=[(best[source],source)]
+    while queue:
+        cost,u=heapq.heappop(queue)
+        if cost!=best[u]:
+            continue
+        for v,(length,vertical,contact) in graph[u]:
+            dist=cost[1]+length
+            vias=cost[2]+vertical
+            contacts=cost[3]+contact
+            nxt=(dist/velocity+vias*via_delay,dist,vias,contacts)
+            if v not in best or nxt<best[v]:
+                best[v]=nxt
+                heapq.heappush(queue,(nxt,v))
+    return best
+
+
+def routed_timing(sdf, switches=None, bom=None, velocity=150., slow=140., fast=172.,
+                  via_delay=0., clock_mhz=12., review_skew=1., warning_skew=2.,
+                  edge_ns=None, headers=None):
+    require(sdf.source_format=="pdsprj","Routed timing needs a placed/routed .pdsprj, not SDF")
+    require(all(math.isfinite(x) for x in (velocity,slow,fast,via_delay,clock_mhz,review_skew,warning_skew))
+            and 0<slow<=velocity<=fast and via_delay>=0 and clock_mhz>0
+            and 0<review_skew<=warning_skew and
+            (edge_ns is None or math.isfinite(edge_ns) and edge_ns>0),
+            "Invalid routed timing settings")
+    with zipfile.ZipFile(sdf.path) as z:
+        require("ROOT.LYT" in z.namelist(),"Project has no layout")
+        data=z.read("ROOT.LYT")
+        _,entities,packages=parse_native_cdb(z.read("ROOT.CDB"))
+    placed=set(sdf.native_info["placed_packages"])
+    require(bool(placed),"Project has no placed components")
+    vias,records=layout_routes(data)
+    defs={}; pads=[]
+    for ref in sorted(placed):
+        p=packages[ref]; f=p["footprint"]
+        if f not in defs:
+            defs[f]=layout_footprint(data,f)
+        pads.extend(layout_package_pads(data,ref,p,defs[f]))
+    padmap=defaultdict(list); bynet=defaultdict(list)
+    for p in pads:
+        padmap[p["ref"],p["pin"]].append(p)
+        if p["net"] not in ("","{NC}"):
+            bynet[p["net"]].append(p)
+    # Reconcile every placed logical pin to the layout net using CDB pad
+    # identities rather than relying on autogenerated net numbers.
+    refs=sdf.native_info["ref_packages"]
+    def pad_id(pin):
+        if pin.ref not in entities or pin.ref not in refs:
+            return None
+        pad=dict(entities[pin.ref]["pins"]).get(pin.pin)
+        return (refs[pin.ref],pad) if pad else None
+    logical_to_layout={}; layout_to_logical={}; omissions=[]
+    for n,pins in sdf.nets.items():
+        ids={pad_id(p) for p in pins if p.ref in refs and refs[p.ref] in placed and p.pin}
+        ids.discard(None)
+        sources=set()
+        for key in ids:
+            if key not in padmap:
+                omissions.append(".".join(key)); continue
+            sources.update(p["net"] for p in padmap[key] if p["net"] not in ("","{NC}"))
+        require(len(sources)<=1,f"Layout/schematic net mismatch: {n} -> {sorted(sources)}")
+        if sources:
+            val=next(iter(sources))
+            require(val not in layout_to_logical or layout_to_logical[val]==n,
+                    f"Layout merges independent schematic nets: {val}")
+            layout_to_logical[val]=n
+            logical_to_layout[n]=val
+            missing=[key for key in ids if key not in padmap or
+                     not any(p["net"]==val for p in padmap[key])]
+            require(not missing,f"Layout: {n} has unmatched placed pad(s): {missing[:8]}")
+        elif len(ids)>1:
+            require(False,f"Layout: connected schematic net {n} has no matched routed pad net")
+    # Use real switch settings and preserve logical pin names/functions.
+    assign_parts(sdf,bom or {})
+    effective,aliases,settings,notes=effective_nets(sdf,switches or {})
+    raw_net={p.identity:n for n,ps in sdf.nets.items() for p in ps if p.ref in refs and p.pin}
+    trackmap=defaultdict(list); viamap=defaultdict(list)
+    for n,l,pts in records:trackmap[n].append((l,pts))
+    for n,pos in vias:viamap[n].append(pos)
+    headers=set(headers or ())|{"EXPANSIONBUSH1","EXPANSIONBUSP1","VIDEOP1"}
+    rows=[]; all_paths=[]; controls=[]; skipped_power=0; no_source=0
+    for name,pins in sorted(effective.items()):
+        if any(a.upper() in POWER_NAMES for a in aliases[name]):
+            skipped_power+=1; continue
+        expected={raw_net[p.identity] for p in pins if p.identity in raw_net}
+        ns={logical_to_layout[n] for n in expected if n in logical_to_layout}
+        if not ns:continue
+        # Ignore single physically unconnected NC pads (no matched layout net).
+        graph=defaultdict(list); ends=defaultdict(list); total=0.; stubs=[]
+        for n in sorted(ns):
+            if n.endswith("=POWER"):continue
+            g,e,length,open_stubs=route_graph(n,trackmap[n],viamap[n],bynet[n])
+            stubs.extend(open_stubs)
+            graph.update(g)
+            for k,v in e.items():ends[k].extend(v)
+            total+=length
+        # A closed contact is a separate connection across two copper nets.
+        # Its internal length/delay is unknown; only the PCB length is counted.
+        for ref,positions in settings.items():
+            for i in positions:
+                a,b=pad_id(Pin(ref,"PS",f"COM{i}")),pad_id(Pin(ref,"PS",f"NO{i}"))
+                if a in ends and b in ends:
+                    for x in ends[a]:
+                        for y in ends[b]:
+                            route_add(graph,x,y,contacts=1)
+        # Deduplicate physical pins and never invent sources for passive nets.
+        actual={}
+        for p in pins:
+            if p.ref not in refs or refs[p.ref] not in placed or not p.pin:
+                continue
+            k=pad_id(p)
+            if k is not None:
+                actual[k]=p
+        logical_roles={k:role(sdf.parts[p.ref],p.pin) for k,p in actual.items() if p.kind=="IP"}
+        critical=bool(any(ROUTE_CONTROL.search(a) for a in aliases[name]) or
+                      any(v!="input" for v in logical_roles.values()))
+        sources=[k for k,p in actual.items() if p.kind in ("OP","TS","IO")]
+        external=[k for k,p in actual.items() if k[0] in headers and p.kind in ("PS","IO")]
+        if not sources:sources=external
+        if not sources:no_source+=1
+        receivers=[k for k,p in actual.items() if p.kind in ("IP","IO","TS") or k[0] in headers]
+        # Include switch/passive endpoints in topology coverage, not skew.
+        connected=set()
+        if graph:
+            start=next((v[0] for k,v in ends.items() if k in actual and len(v)==1),None)
+            if start is not None:
+                reach=route_distances(graph,start,velocity,via_delay)
+                connected={k for k in actual if len(ends.get(k,[]))==1 and ends[k][0] in reach}
+        topology_missing=sorted(".".join(k) for k in actual if k not in connected)
+        row=dict(net=name,aliases=aliases[name],layout_nets=sorted(ns),critical=critical,
+                 logical_receivers=len(receivers),placed_pins=len(actual),
+                 total_copper_mm=round(total,4),vias=sum(len(viamap[n]) for n in ns),
+                 open_stub_candidates=sorted(stubs,key=lambda p:-p["length_mm"]),
+                 topology_unreachable=topology_missing,drivers=[])
+        for k in sorted(sources):
+            sp=actual[k]; driver=".".join(k)
+            source_kind="external-header" if k in external and sp.kind=="PS" else sp.kind
+            entry=dict(source=driver,logical_source=sp.label,source_kind=source_kind,
+                       conditional=source_kind!="OP" or len(sources)>1,
+                       paths=[],unreachable=[])
+            dist=route_distances(graph,ends[k][0],velocity,via_delay) if len(ends.get(k,[]))==1 else {}
+            for dest in sorted(set(receivers)-{k}):
+                dp=actual[dest]; target=".".join(dest)
+                vv=ends.get(dest,[])
+                if len(vv)!=1 or vv[0] not in dist:
+                    entry["unreachable"].append(target);continue
+                t,length,v,c=dist[vv[0]]
+                path=dict(source=driver,receiver=target,logical_source=sp.label,logical_receiver=dp.label,
+                          net=name,length_mm=round(length,4),delay_ns=round(t,6),
+                          fast_ns=round(length/fast+v*via_delay,6),slow_ns=round(length/slow+v*via_delay,6),
+                          layer_transitions=v,switch_contacts=c,receiver_role=logical_roles.get(dest,"bus/connector"),
+                          source_part=sp.ref,receiver_part=dp.ref)
+                entry["paths"].append(path)
+                all_paths.append(path)
+            paths=entry["paths"]
+            # Only compare paths launched at the SAME source. Use the
+            # slow velocity for review threshold; no common-clock proof.
+            if paths:
+                furthest=max(paths,key=lambda p:p["delay_ns"]); nearest=min(paths,key=lambda p:p["delay_ns"])
+                skew=furthest["delay_ns"]-nearest["delay_ns"]
+                slow_skew=max(p["slow_ns"] for p in paths)-min(p["slow_ns"] for p in paths)
+                severity=("warning" if slow_skew>=warning_skew else "review" if slow_skew>=review_skew
+                          else "info" if slow_skew>=.5 else "normal")
+                if entry["unreachable"] or topology_missing:
+                    severity="incomplete"
+                entry.update(nearest=nearest["receiver"],furthest=furthest["receiver"],
+                             min_delay_ns=nearest["delay_ns"],max_delay_ns=furthest["delay_ns"],
+                             skew_ns=round(skew,6),slow_skew_ns=round(slow_skew,6),
+                             level=severity if len(paths)>1 or severity=="incomplete" else "single-receiver",
+                             edge_screen=bool(edge_ns and furthest["slow_ns"]>=edge_ns/2))
+            else:
+                entry.update(level="incomplete" if entry["unreachable"] else "no-receivers")
+            row["drivers"].append(entry)
+            if critical:controls.append((row,entry))
+        rows.append(row)
+    # Route-only spread across separate counter outputs into a decoder, or
+    # across multi-bit candidates sharing driver and receiver packages.
+    groups=defaultdict(list)
+    for p in all_paths:
+        a,b=p["source_part"],p["receiver_part"]
+        if a!=b and p["receiver_role"]=="input" and a in sdf.parts and b in sdf.parts:
+            groups[a,b].append(p)
+    comparisons=[]
+    for (a,b),ps in sorted(groups.items()):
+        if len({p["net"] for p in ps})<2 or len({p["source"] for p in ps})<2:continue
+        spread=max(p["slow_ns"] for p in ps)-min(p["slow_ns"] for p in ps)
+        typ="counter-decoder" if sdf.parts[a].number in COUNTERS and sdf.parts[b].number in DECODERS else "parallel-path-candidate"
+        comparisons.append(dict(source=a,receiver=b,kind=typ,paths=len(ps),
+                                slow_skew_ns=round(spread,6),members=ps))
+    comparisons.sort(key=lambda p:(p["kind"]!="counter-decoder",-p["slow_skew_ns"],p["source"],p["receiver"]))
+    levels=defaultdict(int)
+    for row in rows:
+        for e in row["drivers"]: levels[e["level"]]+=1
+    return dict(version=VERSION,project=sdf.path,
+                assumptions=dict(velocity_mm_ns=velocity,slow_mm_ns=slow,fast_mm_ns=fast,
+                                 via_transition_ns=via_delay,clock_mhz=clock_mhz,period_ns=1000/clock_mhz,
+                                 review_skew_ns=review_skew,warning_skew_ns=warning_skew,edge_ns=edge_ns),
+                coverage=dict(placed_packages=len(placed),intended_unplaced=len(sdf.native_info["intended_unplaced"]),
+                              pad_records=len(pads),unique_pad_ids=len(padmap),layout_vias=len(vias),
+                              track_records=len(records),layers=sorted({l for _,l,_ in records}),
+                              matched_layout_nets=len(layout_to_logical),unmapped_pads=sorted(set(omissions)),
+                              unmatched_signal_track_nets=sorted(set(trackmap)-set(layout_to_logical)-{"GND=POWER","VCC/VDD=POWER"}),
+                              analysed_nets=len(rows),power_groups_skipped=skipped_power,no_source=no_source,
+                              incomplete_topology=sum(bool(r["topology_unreachable"]) for r in rows),
+                              driver_receiver_paths=len(all_paths),levels=dict(levels)),
+                switch_settings=settings,notes=notes+[
+                   "Copper centreline shortest paths only. Delays ignore device/gate propagation, setup/hold, capacitive load, reflection/return paths, and off-board wiring.",
+                   "Layer IDs 0 (top), 15 (bottom) and observed inner layers; full-layer plated vias. Per layer transition delay is user-configured (default zero). Via stubs, planes/pours and unmodelled layers are not analysed. Layouts with no recognised via table are unsupported.",
+                   "Closed DIP contacts join layout nets with zero estimated internal delay. External/header and three-state/bidirectional sources are candidates, not guaranteed active drivers.",
+                   "Only connected placed pad centres on exact trace segments are joined. Missing paths mean incomplete data or routing, not a pass. Skew thresholds are screening values, not timing closure.",
+                   "Parallel path comparisons assume simultaneous launches only for geometric comparison; not a bus timing or glitch-width prediction."],
+                nets=rows,parallel_paths=comparisons)
+
+
+def print_routed_timing(r,all_paths=False):
+    a,c=r["assumptions"],r["coverage"]
+    print(f"\nROUTED TIMING (estimated copper flight time): {r['project']}")
+    print(f"  {a['clock_mhz']:g} MHz, period {a['period_ns']:.3f} ns; velocity {a['velocity_mm_ns']:g} mm/ns "
+          f"({a['slow_mm_ns']:g}..{a['fast_mm_ns']:g}); layer transition {a['via_transition_ns']:g} ns")
+    print(f"  {c['placed_packages']} packages, {c['pad_records']} pads, {c['track_records']} track records, "
+          f"{c['layout_vias']} vias, layers {c['layers']}")
+    print(f"  {c['analysed_nets']} signal groups, {c['driver_receiver_paths']} driver/receiver paths; "
+          f"{c['incomplete_topology']} incomplete groups, {c['no_source']} without identified source")
+    print(f"  Unplaced intended packages: {c['intended_unplaced']}; unmapped placed pins: {len(c['unmapped_pads'])}; "
+          f"unmatched signal track nets: {len(c['unmatched_signal_track_nets'])}")
+    print("  Source levels:",", ".join(f"{k}={v}" for k,v in sorted(c["levels"].items())))
+    print("\n  Critical nets and skew/edge reviews (ns; nearest/farthest from same source):")
+    print("  NET                     SOURCE          PATHS    MIN     MAX    SKEW   LEVEL")
+    for row in r["nets"]:
+        for e in row["drivers"]:
+            show=all_paths or row["critical"] or e["level"] in ("warning","review","incomplete") or e.get("edge_screen")
+            if not show:continue
+            if "skew_ns" in e:
+                print(f"  {row['net']:23s} {e['source']:15s} {len(e['paths']):5d} "
+                      f"{e['min_delay_ns']:7.3f} {e['max_delay_ns']:7.3f} {e['skew_ns']:7.3f}  "
+                      f"{e['level']}{' conditional' if e['conditional'] else ''}{' edge-review' if e.get('edge_screen') else ''}")
+                print(f"    nearest {e['nearest']}; farthest {e['furthest']}; slow-velocity skew {e['slow_skew_ns']:.3f} ns")
+            else:
+                print(f"  {row['net']:23s} {e['source']:15s} {0:5d}     n/a     n/a     n/a  {e['level']}")
+            if e["unreachable"]:print("    Unreachable receivers:",", ".join(e["unreachable"]))
+            if all_paths:
+                for p in e["paths"]:
+                    print(f"    {p['receiver']:15s} {p['length_mm']:9.3f} mm {p['delay_ns']:7.3f} ns "
+                          f"[{p['fast_ns']:.3f}..{p['slow_ns']:.3f}]  {p['layer_transitions']} layer transitions")
+        if row["topology_unreachable"]:
+            print(f"    {row['net']}: incomplete placed topology: {', '.join(row['topology_unreachable'])}")
+        if not row["drivers"]:
+            print(f"  {row['net']:23s} no identified source")
+    print("\n  Open-ended centreline branch candidates (>=0.5 mm; excludes loaded branches):")
+    branch_count=0
+    for row in r["nets"]:
+        for p in row["open_stub_candidates"]:
+            branch_count+=1
+            if all_paths or row["critical"] or p["length_mm"]>=15:
+                print(f"    {row['net']}: {p['length_mm']:.3f} mm open branch on layer {p['layer']} at {p['end_xy_mm']} mm")
+    print(f"    {branch_count} candidates total")
+    print("\n  Counter-to-decoder and parallel path geometry (slow-velocity spread):")
+    for g in r["parallel_paths"]:
+        if all_paths or g["kind"]=="counter-decoder" or g["slow_skew_ns"]>=a["review_skew_ns"]:
+            print(f"    {g['source']} -> {g['receiver']}: {g['kind']}, {g['paths']} paths, {g['slow_skew_ns']:.3f} ns")
+    print("\n  Limitations:")
+    for n in r["notes"]:print("   -",n)
+
+
+
+def compare_routed_timing(old,new):
+    def paths(r):
+        return {(p["source"],p["receiver"]):p for n in r["nets"] for d in n["drivers"] for p in d["paths"]}
+    a,b=paths(old),paths(new)
+    changed=[]
+    for k in sorted(a.keys() & b.keys()):
+        x,y=a[k],b[k]
+        diff=y["length_mm"]-x["length_mm"]
+        delay=y["delay_ns"]-x["delay_ns"]
+        if abs(diff)>=0.001 or x["layer_transitions"]!=y["layer_transitions"] or x["switch_contacts"]!=y["switch_contacts"]:
+            changed.append(dict(source=k[0],receiver=k[1],old_net=x["net"],new_net=y["net"],
+                                old_mm=x["length_mm"],new_mm=y["length_mm"],delta_mm=round(diff,4),
+                                delta_ns=round(delay,6),old_layer_transitions=x["layer_transitions"],
+                                new_layer_transitions=y["layer_transitions"],
+                                old_switch_contacts=x["switch_contacts"],new_switch_contacts=y["switch_contacts"]))
+    changed.sort(key=lambda x:(-abs(x["delta_ns"]),-abs(x["delta_mm"]),x["source"],x["receiver"]))
+    return dict(old=old["project"],new=new["project"],matched_paths=len(a.keys() & b.keys()),
+                changed_paths=changed,old_only_paths=[a[k] for k in sorted(a.keys()-b.keys())],
+                new_only_paths=[b[k] for k in sorted(b.keys()-a.keys())])
+
+
+def print_routed_comparison(r,all_paths=False):
+    print(f"\nROUTED PATH REVISION COMPARISON: {r['old']} -> {r['new']}")
+    print(f"  {r['matched_paths']} matched physical driver/receiver pairs; "
+          f"{len(r['changed_paths'])} changed; {len(r['old_only_paths'])} old-only; "
+          f"{len(r['new_only_paths'])} new-only")
+    for x in r["changed_paths"] if all_paths else r["changed_paths"][:20]:
+        print(f"  {x['source']} -> {x['receiver']}: {x['old_mm']:.3f} -> {x['new_mm']:.3f} mm "
+              f"({x['delta_mm']:+.3f} mm, {x['delta_ns']:+.3f} ns), layer transitions "
+              f"{x['old_layer_transitions']} -> {x['new_layer_transitions']}")
+    if not all_paths and len(r["changed_paths"])>20:
+        print("  Use --all-paths or --json for the complete comparison.")
+    print("  Matches physical pin identities only; changed logic or reference designators need a connectivity comparison.")
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version",action="version",version=VERSION)
@@ -1581,6 +2157,24 @@ def main(argv=None):
     p.add_argument("--no-assume-ls",action="store_true",help="Do not assume generic 74xx model is a fitted LS part")
     p.add_argument("--json",action="store_true")
     p.add_argument("--fail-on",choices=("error","warning","none"),default="error")
+    p=sub.add_parser("timing",help="Estimate copper flight time and routed skew from a PDSPRJ layout")
+    p.add_argument("project",help="Placed and routed .pdsprj")
+    p.add_argument("--board-group")
+    p.add_argument("--bom")
+    p.add_argument("--switch",action="append",default=[],metavar="REF=1,7")
+    p.add_argument("--external-header",action="append",default=[],metavar="REF")
+    p.add_argument("--velocity",type=float,default=150.,help="Nominal PCB propagation velocity, mm/ns")
+    p.add_argument("--slow-velocity",type=float,default=140.,help="Slow PCB velocity, mm/ns")
+    p.add_argument("--fast-velocity",type=float,default=172.,help="Fast PCB velocity, mm/ns")
+    p.add_argument("--via-delay-ns",type=float,default=0.,help="Assumed delay per layer transition, ns; default copper-only")
+    p.add_argument("--clock-mhz",type=float,default=12.)
+    p.add_argument("--compare",metavar="OLD.pdsprj",help="Compare routed paths against an older routed project")
+    p.add_argument("--review-skew-ns",type=float,default=1.)
+    p.add_argument("--warning-skew-ns",type=float,default=2.)
+    p.add_argument("--edge-ns",type=float,help="Optional fastest rise/fall time for one-way delay >= half-edge screen")
+    p.add_argument("--all-paths",action="store_true",help="Display all paths rather than critical/review summary")
+    p.add_argument("--json",action="store_true",help="Complete machine-readable path report")
+    p.add_argument("--fail-on",choices=("warning","review","incomplete","none"),default="none")
     p=sub.add_parser("compare",help="Compare projects and/or matching SDF exports")
     p.add_argument("old"); p.add_argument("new")
     p.add_argument("--board-group",help="Native intended board GROUP (applies to both projects)")
@@ -1603,6 +2197,26 @@ def main(argv=None):
             if result or not args.project:
                 return result
             return validate_native_fixture(args.project,args.logical_sdf,args.physical_sdf,args.bom,args.board_group)
+        if args.command=="timing":
+            sdf=read_input(args.project,args.board_group)
+            r=routed_timing(sdf,dict(map(parse_switch,args.switch)),read_bom(args.bom) if args.bom else None,
+                            args.velocity,args.slow_velocity,args.fast_velocity,args.via_delay_ns,
+                            args.clock_mhz,args.review_skew_ns,args.warning_skew_ns,args.edge_ns,args.external_header)
+            if args.compare:
+                old=read_input(args.compare,args.board_group)
+                prev=routed_timing(old,dict(map(parse_switch,args.switch)),None,
+                                   args.velocity,args.slow_velocity,args.fast_velocity,args.via_delay_ns,
+                                   args.clock_mhz,args.review_skew_ns,args.warning_skew_ns,args.edge_ns,args.external_header)
+                r["revision_comparison"]=compare_routed_timing(prev,r)
+            if args.json:print(json.dumps(r,indent=2))
+            else:
+                print_routed_timing(r,args.all_paths)
+                if args.compare:print_routed_comparison(r["revision_comparison"],args.all_paths)
+            c=r["coverage"]; levels=c["levels"]
+            return int((args.fail_on in ("warning","review") and levels.get("warning",0)>0) or
+                       (args.fail_on=="review" and levels.get("review",0)>0) or
+                       (args.fail_on=="incomplete" and (c["incomplete_topology"] or c["intended_unplaced"] or
+                        c["unmapped_pads"] or c["unmatched_signal_track_nets"] or levels.get("incomplete",0))))
         if args.command=="audit":
             if not 0 < args.threshold <= 1 or args.clock_load_threshold < 1:
                 raise ValueError("threshold must be in (0,1], clock threshold must be positive")
