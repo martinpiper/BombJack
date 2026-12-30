@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MegaWang SDF checker, v2.2. Python 3.10+, standard library only.
+"""MegaWang SDF checker, v2.3. Python 3.10+, standard library only.
 
 Audit a LOGICAL export or native Proteus project, with optional routed BOM:
   python sdfcheck.py audit APU.pdsprj
@@ -79,7 +79,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "2.2"
+VERSION = "2.3"
 # Profiles use low/high current magnitudes. Pattern matches logical pin spelling.
 # Source references: TI SN74LS00/04/08/10/11/20/32/74A/85/138/139A/153/157/
 # 161A/164/244/251/273/283/373/682, recommended operating and electrical tables.
@@ -1832,15 +1832,54 @@ def selftest():
                 n=name.encode()
                 return (b"\xff\xff"+bytes(5)+b"\x80"+struct.pack("<HBii",76,2,*xy)+
                         bytes(11)+b"\xff"*4+struct.pack("<IH",1,len(n))+n)
-            def track(name,layer,pts):
+            def track(name,layer,pts,flags=bytes.fromhex("0001000000010000")):
                 n=name.encode()
-                h=struct.pack("<IB",len(pts)-1,layer)+bytes(14)+bytes.fromhex("0001000000010000")
+                h=struct.pack("<IB",len(pts)-1,layer)+bytes(14)+flags
                 return h+b"".join(struct.pack("<ii",*p) for p in pts)+b"\xff"*4+b"\0"+struct.pack("<H",len(n))+n
             b=b"PCB LAYOUT FILE\x1a"+bytes(8)+via("V",(1,2))+track("A",0,[(0,0),(1,2)])+bytes(4)+track("B",2,[(1,2),(4,5)])+bytes(20)
             v,t=layout_routes(b)
             self.assertEqual(v,[("V",(1,2))])
             self.assertEqual(t,[("A",0,[(0,0),(1,2)]),("B",2,[(1,2),(4,5)])])
             with self.assertRaises(FormatError):layout_routes(b[:-25]+b"broken")
+            prefix=b"PCB LAYOUT FILE\x1a"+bytes(8)+via("V",(1,2))
+            variant=bytes.fromhex("0001000000000000")
+            points=[(0,0),(1,2)]
+            self.assertEqual(layout_routes(prefix+track("GND=POWER",0,points,variant))[1],
+                             [("GND=POWER",0,points)])
+            with self.assertRaises(FormatError):
+                layout_routes(prefix+track("SIGNAL",0,points,variant))
+            with self.assertRaises(FormatError):
+                layout_routes(prefix+track("GND=POWER",2,points,variant))
+        def test_native_footprint_optional_guid(self):
+            def definition(guid):
+                name=b"TEST"
+                h=struct.pack("<H",len(name))+name+bytes(10)+struct.pack("<H",len(guid))+guid
+                h+=bytes(9)+b"\x01\x00\x95\x03"+struct.pack("<I",2)
+                def pad(label,x,y):
+                    return struct.pack("<ii",x,y)+bytes(16)+label.ljust(8,b"\0")+b"PADSTYLE\0"
+                return h+pad(b"1",0,0)+pad(b"2",127000,0)+b";PAD STYLES\nPADSTYLE,1\n;TRACE STYLES"
+            expected=[("1",(0,0)),("2",(127000,0))]
+            self.assertEqual(layout_footprint(definition(b""),"TEST"),expected)
+            self.assertEqual(layout_footprint(definition(b"{3ba19804-9902-4947-8e12-1a56b14ef014}"),"TEST"),expected)
+            with self.assertRaises(FormatError):
+                layout_footprint(definition(b"not-a-valid-guid"),"TEST")
+        def test_native_mechanical_pad(self):
+            package={"id":7,"footprint":"TEST"}
+            prefix=next(native_layout_markers("J3",package))+b"PART VALUE\0"+bytes(4)+struct.pack("<I",2)
+            def pad(flags,point,net=b""):
+                record=flags+bytes(3)+struct.pack("<ii",*point)+bytes(15)+struct.pack("<I",bool(net))
+                return record+(struct.pack("<H",len(net))+net if net else b"")
+            mask=b"\x3d"+bytes(7)
+            base=pad(bytes(8),(100,200),b"SIGNAL")
+            definition=[("1",(0,0)),("MH1",(1000,0))]
+            result=layout_package_pads(prefix+base+pad(mask,(1100,200)),"J3",package,definition)
+            self.assertEqual(result[0]["net"],"SIGNAL")
+            self.assertEqual(result[1]["net"],"")
+            self.assertFalse(result[1]["through"])
+            with self.assertRaises(FormatError):
+                layout_package_pads(prefix+base+pad(mask,(1100,200),b"SIGNAL"),"J3",package,definition)
+            with self.assertRaises(FormatError):
+                layout_package_pads(prefix+base+pad(mask,(1100,200)),"J3",package,[("1",(0,0)),("2",(1000,0))])
         def test_routed_revision_diff(self):
             def r(mm):
                 return dict(project=str(mm),nets=[dict(drivers=[dict(paths=[dict(source="A.1",receiver="B.2",
@@ -1945,8 +1984,19 @@ def layout_xy(data, pos):
 def layout_footprint(data, footprint):
     """Read ordered footprint pad labels and reference coordinates."""
     f = footprint.encode("cp1252")
-    ends = [m.end() for m in re.finditer(re.escape(struct.pack("<H", len(f))+f), data)
-            if data[m.end()+21:m.end()+25] == b"\x01\x00\x95\x03"]
+    ends=[]
+    for m in re.finditer(re.escape(struct.pack("<H",len(f))+f),data):
+        q=m.end()
+        if q+25>len(data):continue
+        n=layout_u16(data,q+10)
+        # Library-origin packages can carry a length-prefixed GUID.
+        # The legacy user-defined footprints have length zero.
+        guid=data[q+12:q+12+n]
+        if n!=0 and not (n==38 and re.fullmatch(rb"\{[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}",guid)):
+            continue
+        if data[q+12+n:q+13+n]!=b"\0":continue
+        if data[q+21+n:q+25+n]==b"\x01\x00\x95\x03":
+            ends.append(q+n)
     require(len(ends) == 1, f"Layout: cannot uniquely locate {footprint} definition")
     q = ends[0]
     count = layout_u32(data,q+25)
@@ -1981,9 +2031,13 @@ def layout_package_pads(data, ref, package, definition):
     pads=[]
     for label,_ in definition:
         flags=data[i:i+8]
-        require(flags in (bytes(8),b"\xff\xff"+bytes(5)+b"\x80"),
-                f"Layout: unsupported pad layer mask for {ref}.{label}")
         n=layout_u32(data,i+34)
+        # The stereo jack has unconnected mechanical mounting holes.
+        # Retain geometry for the rigid-transform check, but never
+        # treat these as plated electrical pad connections.
+        mechanical=flags==b"\x3d"+bytes(7) and n==0 and re.fullmatch(r"MH\d+",label)
+        require(flags in (bytes(8),b"\xff\xff"+bytes(5)+b"\x80") or mechanical,
+                f"Layout: unsupported pad layer mask for {ref}.{label}")
         require(n in (0,1),f"Layout: unsupported pad net count for {ref}.{label}")
         if n:
             l=layout_u16(data,i+38)
@@ -2045,13 +2099,20 @@ def layout_routes(data):
         layer=h[4]
         end=i+27+8*(n+1)
         require(0<n<100000 and layer in LAYOUT_LAYERS and
-                h[19:]==bytes.fromhex("0001000000010000") and
+                h[19:] in (bytes.fromhex("0001000000010000"),bytes.fromhex("0001000000000000")) and
                 data[end:end+5]==b"\xff"*4+b"\0",
                 f"Layout: unknown track record at 0x{i:x}; no timing estimate")
         l=layout_u16(data,end+5)
         name=data[end+7:end+7+l]
         require(0<l<1024 and len(name)==l and re.fullmatch(rb"[ -~]+",name),
                 "Layout: invalid track net name")
+        # Audio V10.0 has three well-formed top-layer GND tracks with
+        # the final flag word cleared. Power geometry is not timed.
+        # The flag's semantic meaning is not known; do not extend this
+        # exception to signal copper without an independently checked sample.
+        require(h[19:]==bytes.fromhex("0001000000010000") or
+                (layer==0 and name.endswith(b"=POWER")),
+                f"Layout: unsupported signal/track flags at 0x{i:x}; no timing estimate")
         pts=list(struct.iter_unpack("<ii",data[i+27:end]))
         records.append((name.decode("ascii"),layer,pts))
         i=end+7+l
