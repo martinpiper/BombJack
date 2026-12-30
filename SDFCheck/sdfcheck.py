@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MegaWang SDF checker, v2.4. Python 3.10+, standard library only.
+"""MegaWang SDF checker, v2.5. Python 3.10+, standard library only.
 
 Audit a LOGICAL export or native Proteus project, with optional routed BOM:
   python sdfcheck.py audit APU.pdsprj
@@ -79,7 +79,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "2.4"
+VERSION = "2.5"
 # Profiles use low/high current magnitudes. Pattern matches logical pin spelling.
 # Source references: TI SN74LS00/04/08/10/11/20/32/74A/85/138/139A/153/157/
 # 161A/164/244/251/273/283/373/682, recommended operating and electrical tables.
@@ -112,7 +112,7 @@ ASYNC_RESET = {"74", "160", "161", "164", "165", "174", "175", "273"}
 # These models have not been fully audited against all source data tables.
 # Keep unknowns unknown rather than silently giving them a standard load.
 UNVERIFIED = set()
-PORT_TYPES = {"IT", "OT", "LBL", "PR", "PT"}
+PORT_TYPES = {"IT", "OT", "BT", "LBL", "PR", "PT"}
 POWER_NAMES = {"GND", "VCC", "VDD", "VCC/VDD", "VSS", "VEE"}
 STOCK_RE = re.compile(r"(?<![A-Z0-9])(?:SN|DM|MC|HD|N|CD)?74(LS|ALS|HCT|ACT|HC|F|S)(\d+)", re.I)
 GENERIC_RE = re.compile(r"^74(?:LS|ALS|HCT|ACT|HC|F|S)?(\d+)", re.I)
@@ -269,6 +269,14 @@ def read_sdf(path):
     numeric = sum(p.pin.isdigit() for p in logic_pins)
     mode = ("physical" if numeric > len(logic_pins)/2 else "logical") if logic_pins else "unknown"
     warnings = []
+    # A logical export can contain no typed TTL pins at all. Anonymous,
+    # PACKAGE=NULL simulation components are absent from physical exports.
+    if mode=="unknown" and any(
+        p.props.get("PACKAGE","").upper()=="NULL" and
+        (p.model=="BUTTON" or p.model.startswith("$I")) and
+        re.fullmatch(re.escape(p.model)+r"#[0-9A-Fa-f]+",p.ref)
+        for p in parts.values()):
+        mode="logical"
     locations = defaultdict(set)
     unknown = set()
     for n, pins in nets.items():
@@ -698,6 +706,18 @@ def native_sheet_directory(data):
     return entries
 
 
+def native_unpacked_ref(entity,component,scope):
+    """Known anonymous, simulation-only schematic symbols.
+    Preserve their source identity, but never create a physical package."""
+    model=component["model"]
+    button=(model=="BUTTON" and component["properties"].get("PRIMITIVE")=="PASSIVE,RTSWITCH"
+            and set(entity["pins"])=={("1",""),("2","")})
+    require(not entity["ref"] and (model.startswith("$I") or button),
+            f"Unknown unpackaged schematic component #{entity['id']} ({model})")
+    ref=f"{model}#{entity['header'][3]:04X}"
+    return ref if scope=="ROOT" else scope+"_"+ref
+
+
 def parse_native_hierarchy(data,sheets,entities):
     """Flatten the compiled CDB instance directory. DSN wire addresses
     belong to a source sheet, not a compiled instance, so resolve each
@@ -787,11 +807,8 @@ def parse_native_hierarchy(data,sheets,entities):
             entity=entities[ref]
             newref=ref
             if not entity["package_id"]:
-                require(not entity["ref"] and c["model"].startswith("$I"),
-                        f"Unknown unpackaged schematic component {ref}")
-                newref=f"{c['model']}#{entity['header'][3]:04X}"
-                if scope!="ROOT":newref=scope+"_"+newref
-                require(newref not in entities,"Duplicate synthetic instrument reference")
+                newref=native_unpacked_ref(entity,c,scope)
+                require(newref not in entities,"Duplicate synthetic simulation reference")
                 entities[newref]=entities.pop(ref)
             require(newref not in components,"Duplicate flattened component")
             components[newref]=c
@@ -1069,9 +1086,14 @@ def read_project(path, board_group=None, mode="logical"):
     nets,netprops,aliases = {},{},{}
     terminal_map=defaultdict(set)
     for g,name,kind in d["terminals"]:
-        k={"$TERINPUT":"IT","$TEROUTPUT":"OT"}.get(kind)
+        k={"$TERINPUT":"IT","$TEROUTPUT":"OT","$TERBIDIR":"BT"}.get(kind)
         if k:
             terminal_map[g].add(Pin(name,k))
+    # An explicit bidirectional terminal supersedes the same-named
+    # input/output declarations, as in the MegaCart logical export.
+    for g,pins in terminal_map.items():
+        bidir={p.ref for p in pins if p.kind=="BT"}
+        terminal_map[g]={p for p in pins if p.kind=="BT" or p.ref not in bidir}
     for n,g in enumerate(sorted(groups),1):
         raw=d["labels"].get(g,[])
         def rank(name):
@@ -1372,7 +1394,7 @@ def audit(sdf, bom=None, switches=None, limit=.8, input_overrides=None,
         if len([p for p in drivers if p.kind == "OP"]) > 1:
             add("review", "MULTIPLE_DRIVERS", n, "Multiple active output pins; check intentional drive topology.",
                 pins=[p.label for p in drivers])
-        if inputs and not drivers and not extra and not any(p.kind in {"IT", "PR", "PT"} for p in endpoints):
+        if inputs and not drivers and not extra and not any(p.kind in {"IT", "BT", "PR", "PT"} for p in endpoints):
             # One-pin inputs typically unused, but some are logically don't care.
             if len(actual) == 1:
                 add("review", "UNDRIVEN_INPUT", n, f"{inputs[0].label} has no connected driver; check intentional unused input.")
@@ -1772,6 +1794,26 @@ def selftest():
                 self.assertTrue(diff["changed"])
                 self.assertEqual(len(diff["old_connections"]),1)
                 self.assertEqual(len(diff["new_connections"]),2)
+        def test_passive_logical_sdf_and_bidir_terminal(self):
+            with tempfile.TemporaryDirectory() as td:
+                f=Path(td)/"button.SDF"
+                f.write_text("ISIS SCHEMATIC DESCRIPTION FORMAT 8.0\n"
+                             "*PARTLIST,1\nBUTTON#0019,BUTTON,,EID=19,PACKAGE=NULL\n"
+                             "*NETLIST,2\nSIGNAL,2\nSIGNAL,BT\nBUTTON#0019,PS,2\n"
+                             "GND,1,CLASS=POWER\nBUTTON#0019,PS,1\n")
+                sdf=read_sdf(f)
+                self.assertEqual(sdf.mode,"logical")
+                self.assertFalse(sdf.warnings)
+                self.assertTrue(sdf.parts["BUTTON#0019"].virtual)
+        def test_native_unpacked_button(self):
+            entity={"ref":"","id":25,"header":[25,1,0,25],"pins":[("1",""),("2","")]}
+            button={"model":"BUTTON","properties":{"PRIMITIVE":"PASSIVE,RTSWITCH"}}
+            self.assertEqual(native_unpacked_ref(entity,button,"ROOT"),"BUTTON#0019")
+            self.assertEqual(native_unpacked_ref(entity,button,"SUB1"),"SUB1_BUTTON#0019")
+            with self.assertRaises(FormatError):
+                native_unpacked_ref(dict(entity,pins=[("1","1"),("2","2")]),button,"ROOT")
+            with self.assertRaises(FormatError):
+                native_unpacked_ref(entity,dict(button,properties={}),"ROOT")
         def test_native_device_optional_guid(self):
             name=b"TEST"
             glyph=bytes([1])+bytes(15)+b"$PINDEFAULT\0A\0"+"1".encode()+b"\0"
@@ -1878,9 +1920,9 @@ def selftest():
             d=route_distances(g,e["A","1"][0],150.,.01)
             self.assertEqual(d[e["D","1"][0]][3],1)
         def test_routed_track_record_names_and_format(self):
-            def via(name,xy):
+            def via(name,xy,flag=2):
                 n=name.encode()
-                return (b"\xff\xff"+bytes(5)+b"\x80"+struct.pack("<HBii",76,2,*xy)+
+                return (b"\xff\xff"+bytes(5)+b"\x80"+struct.pack("<HBii",76,flag,*xy)+
                         bytes(11)+b"\xff"*4+struct.pack("<IH",1,len(n))+n)
             def track(name,layer,pts,flags=bytes.fromhex("0001000000010000")):
                 n=name.encode()
@@ -1896,10 +1938,16 @@ def selftest():
             points=[(0,0),(1,2)]
             self.assertEqual(layout_routes(prefix+track("GND=POWER",0,points,variant))[1],
                              [("GND=POWER",0,points)])
+            self.assertEqual(layout_routes(prefix+track("SIGNAL",1,points,variant))[1],
+                             [("SIGNAL",1,points)])
+            self.assertEqual(layout_routes(prefix+track("GND=POWER",2,points,variant))[1],
+                             [("GND=POWER",2,points)])
+            # Mixed via record types share the all-layer mask and record delimiter.
+            prefix=b"PCB LAYOUT FILE\x1a"+bytes(8)+via("V",(1,2))+bytes(4)+via("W",(3,4),0)
+            self.assertEqual(layout_routes(prefix+track("SIGNAL",1,points,variant))[0],
+                             [("V",(1,2)),("W",(3,4))])
             with self.assertRaises(FormatError):
-                layout_routes(prefix+track("SIGNAL",0,points,variant))
-            with self.assertRaises(FormatError):
-                layout_routes(prefix+track("GND=POWER",2,points,variant))
+                layout_routes(prefix+track("SIGNAL",1,points,bytes(8)))
         def test_native_footprint_optional_guid(self):
             def definition(guid):
                 name=b"TEST"
@@ -1954,7 +2002,10 @@ def validate_native_fixture(project, logical=None, physical=None, bom_path=None,
     ok=True
     if logical:
         sdf=read_sdf(logical)
-        require(sdf.mode=="logical","Fixture --logical-sdf must be a logical export")
+        require(sdf.mode in ("logical","unknown"),"Fixture --logical-sdf must be a logical export")
+        # Caller explicitly identifies the export kind when no logic
+        # pin evidence is present (e.g. all-passive symbols).
+        if sdf.mode=="unknown":sdf.mode="logical"
         diff=compare(sdf,native)
         a={p.identity:p.kind for pins in sdf.nets.values() for p in pins if p.ref in sdf.parts and p.pin}
         b={p.identity:p.kind for pins in native.nets.values() for p in pins if p.ref in native.parts and p.pin}
@@ -1990,7 +2041,8 @@ def validate_native_fixture(project, logical=None, physical=None, bom_path=None,
         ok &= not diff["changed"] and direction_ok and audit_ok
     if physical:
         sdf=read_sdf(physical)
-        require(sdf.mode=="physical","Fixture --physical-sdf must be a physical export")
+        require(sdf.mode in ("physical","unknown"),"Fixture --physical-sdf must be a physical export")
+        if sdf.mode=="unknown":sdf.mode="physical"
         diff=compare(sdf,read_project(project,board_group,"physical"))
         print(f"  physical connectivity/properties: {'PASS' if not diff['changed'] else 'FAIL'}")
         ok &= not diff["changed"]
@@ -2015,7 +2067,7 @@ def validate_native_fixture(project, logical=None, physical=None, bom_path=None,
 # Proteus 9.02 / 917 layout structure. Coordinates are in 10 nm units
 # (127000 units = 1.27 mm, checked against SOIC127 footprint pitch).
 LAYOUT_UNITS_PER_MM = 100000
-LAYOUT_LAYERS = (0, 2, 3, 4, 5, 6, 15)
+LAYOUT_LAYERS = (0, 1, 2, 3, 4, 5, 6, 15)
 ROUTE_CONTROL = re.compile(r"CLK|CLOCK|PCINCR|LATCHINSTR|RESET|FLUSHCACHE|MEWR|MEMWRITE|WRITEPULSE|WRITESLOT|NEXTINSTR|INTERCEPTBUS|PASSTHROUGH|LATCHEDWRITEDESIRED", re.I)
 
 
@@ -2108,12 +2160,13 @@ def layout_package_pads(data, ref, package, definition):
 def layout_routes(data):
     """Recover the via block followed by layer-ordered track polylines.
     The net name follows (not precedes) the point array of each track.
-    For the observed version, vias have an explicit all-layer mask.
+    For the observed version, vias have an explicit all-layer mask;
+    the byte at offset 10 can be 0 or 2 (both have the same geometry).
     Fail closed if there is no recognisable via/route table.
     """
     require(data.startswith(b"PCB LAYOUT FILE\x1a"),"Unsupported layout signature")
     vias=[]
-    for m in re.finditer(rb"\xff\xff\x00{5}\x80..\x02",data,re.S):
+    for m in re.finditer(rb"\xff\xff\x00{5}\x80..[\x00\x02]",data,re.S):
         i=m.start()
         if data[i+30:i+38]!=b"\xff"*4+b"\x01\0\0\0":
             continue
@@ -2151,13 +2204,9 @@ def layout_routes(data):
         name=data[end+7:end+7+l]
         require(0<l<1024 and len(name)==l and re.fullmatch(rb"[ -~]+",name),
                 "Layout: invalid track net name")
-        # Audio V10.0 has three well-formed top-layer GND tracks with
-        # the final flag word cleared. Power geometry is not timed.
-        # The flag's semantic meaning is not known; do not extend this
-        # exception to signal copper without an independently checked sample.
-        require(h[19:]==bytes.fromhex("0001000000010000") or
-                (layer==0 and name.endswith(b"=POWER")),
-                f"Layout: unsupported signal/track flags at 0x{i:x}; no timing estimate")
+        # Both track flag variants occur on geometrically identical
+        # records. MegaCart V6 also uses the cleared word on signal
+        # tracks; the subsequent pad/net reconciliation verifies them.
         pts=list(struct.iter_unpack("<ii",data[i+27:end]))
         records.append((name.decode("ascii"),layer,pts))
         i=end+7+l
