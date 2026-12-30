@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MegaWang SDF checker, v2.8. Python 3.10+, standard library only.
+"""MegaWang SDF checker, v2.9. Python 3.10+, standard library only.
 
 Audit a LOGICAL export or native Proteus project, with optional routed BOM:
   python sdfcheck.py audit APU.pdsprj
@@ -14,6 +14,7 @@ Routed timing (experimental native layout parser):
   python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --all-paths
   python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --sort skew --all-paths
   python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --sort max --ascending
+  python sdfcheck.py timing "Audio3 routed.pdsprj" --pin-type 'U492.$RESET$=OP'
   python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --json > timing.json
   python sdfcheck.py timing new.pdsprj --compare old.pdsprj
 
@@ -67,6 +68,10 @@ Sources: https://www.ti.com/lit/ds/symlink/sn74ls{part}.pdf
 The 6264FAST model is not treated as a measured TTL load. LS244 high-drive
 budget is conservative: 3 mA at specified VOH >= 2.4 V, not 15 mA at 2 V.
 Use --input-load/--output-drive to provide verified part- or pin-specific values.
+Use repeatable --pin-type REF.LOGICAL_PIN=TYPE to override an electrical
+pin classification for analysis only (IP, OP, IO, TS, PS, PP). No current
+rating is inferred from a type override. Timing --compare applies the same
+overrides to both revisions; unknown or ambiguous pins are rejected.
 """
 from __future__ import annotations
 
@@ -82,11 +87,11 @@ import zipfile
 from xml.etree import ElementTree as ET
 import unittest
 from collections import defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "2.8"
+VERSION = "2.9"
 # Profiles use low/high current magnitudes. Pattern matches logical pin spelling.
 # Source references: TI SN74LS00/04/08/10/11/20/32/74A/85/138/139A/153/157/
 # 161A/164/244/251/273/283/373/682, recommended operating and electrical tables.
@@ -1309,6 +1314,57 @@ def effective_nets(sdf, overrides):
     return nets, aliases, settings, notes
 
 
+PIN_TYPE_CHOICES = frozenset(NATIVE_PIN_KINDS.values())
+
+
+def parse_pin_type_overrides(values):
+    """Exact reference and logical pin label; preserve punctuation and
+    split at the last '=' because some Proteus pin names contain '='."""
+    overrides={}
+    for value in values:
+        label,sep,kind=value.rpartition("=")
+        label,kind=label.strip().upper(),kind.strip().upper()
+        if not sep or "." not in label or label.startswith(".") or label.endswith(".") or kind not in PIN_TYPE_CHOICES:
+            raise ValueError(f"Invalid pin type override {value!r}; use REF.LOGICAL_PIN=TYPE "
+                             f"({', '.join(sorted(PIN_TYPE_CHOICES))})")
+        if label in overrides and overrides[label]!=kind:
+            raise ValueError(f"Conflicting pin type overrides for {label}")
+        overrides[label]=kind
+    return overrides
+
+
+def apply_pin_type_overrides(sdf, overrides):
+    """Copy net rows, apply exact overrides, and return an audit trail.
+    The original imported pin objects and all project files are unchanged."""
+    if not overrides:return sdf,[]
+    overrides=parse_pin_type_overrides(f"{label}={kind}" for label,kind in overrides.items())
+    matches=defaultdict(list)
+    for n,pins in sdf.nets.items():
+        for index,p in enumerate(pins):
+            if p.ref in sdf.parts and p.pin and p.label.upper() in overrides:
+                matches[p.label.upper()].append((n,index,p))
+    applied=[]
+    # Validate all targets before making any changes.
+    for label in sorted(overrides):
+        candidates=matches[label]
+        if len(candidates)!=1:
+            raise ValueError(f"Pin type override {label}: "
+                             +("no matching component pin" if not candidates else "ambiguous component pin")
+                             +"; use the exact logical reference and pin name")
+        n,_,p=candidates[0]
+        applied.append(dict(pin=p.label,old_type=p.kind,new_type=overrides[label],logical_net=n))
+    nets={n:list(pins) for n,pins in sdf.nets.items()}
+    for label,kind in overrides.items():
+        n,index,p=matches[label][0]
+        nets[n][index]=replace(p,kind=kind)
+    return replace(sdf,nets=nets),applied
+
+
+def pin_type_notes(applied):
+    return [f"Pin type override: {x['pin']} {x['old_type']} -> {x['new_type']} (analysis only)."
+            for x in applied]
+
+
 def parse_rating(s):
     key, sep, value = s.partition("=")
     if not sep:
@@ -1428,11 +1484,13 @@ def placement_review(sdf,bom,headers):
 
 
 def audit(sdf, bom=None, switches=None, limit=.8, input_overrides=None,
-          output_overrides=None, include_virtual=False, assume_ls=True, extra_clock_threshold=8, external_headers=None):
+          output_overrides=None, include_virtual=False, assume_ls=True, extra_clock_threshold=8, external_headers=None,
+          pin_type_overrides=None):
     if sdf.mode != "logical":
         raise ValueError("Audit requires LOGICAL SDF (pin names); PHYSICAL SDF is supported by compare.")
+    sdf,applied_pin_types=apply_pin_type_overrides(sdf,pin_type_overrides)
     bom = bom or {}
-    notes = sdf.warnings + assign_parts(sdf, bom, assume_ls)
+    notes = sdf.warnings + pin_type_notes(applied_pin_types) + assign_parts(sdf, bom, assume_ls)
     nets, aliases, settings, sw_notes = effective_nets(sdf, switches or {})
     notes += sw_notes
     parts = {r: p for r, p in sdf.parts.items() if include_virtual or not p.virtual}
@@ -1650,7 +1708,8 @@ def audit(sdf, bom=None, switches=None, limit=.8, input_overrides=None,
                 part_inventory=[{"ref": p.ref, "model": p.model, "fitted_profile": p.fitted,
                                  "stock_code": p.stock_code,"source":p.source}
                                 for p in sorted(parts.values(),key=lambda p:p.ref)],
-                summary={s:sum(f["severity"]==s for f in findings) for s in order})
+                summary={s:sum(f["severity"]==s for f in findings) for s in order},
+                **({"pin_type_overrides":applied_pin_types} if applied_pin_types else {}))
 
 
 def compare(a,b,hardware_only=False):
@@ -2117,6 +2176,27 @@ def selftest():
                 layout_package_pads(prefix+base+pad(mask,(1100,200),b"SIGNAL"),"J3",package,definition)
             with self.assertRaises(FormatError):
                 layout_package_pads(prefix+base+pad(mask,(1100,200)),"J3",package,[("1",(0,0)),("2",(1000,0))])
+        def test_pin_type_overrides(self):
+            parts={"U1":Part("U1","SUPERVISOR","",{}),"U2":Part("U2","74161","",{})}
+            nets={"RESET":[Pin("U1","PS","$RESET$"),Pin("U2","IP","MR")],
+                  "EQUALITY":[Pin("U1","PS","A=B")]}
+            sdf=SDF("test",parts,nets,{},"logical",[])
+            mapping=parse_pin_type_overrides(["u1.$reset$=op","U1.A=B=TS"])
+            self.assertEqual(mapping,{"U1.$RESET$":"OP","U1.A=B":"TS"})
+            changed,applied=apply_pin_type_overrides(sdf,mapping)
+            self.assertEqual(changed.nets["RESET"][0],Pin("U1","OP","$RESET$"))
+            self.assertEqual(changed.nets["EQUALITY"][0],Pin("U1","TS","A=B"))
+            self.assertEqual(sdf.nets["RESET"][0],Pin("U1","PS","$RESET$"))
+            self.assertEqual(applied[0]["old_type"],"PS")
+            report=audit(sdf,pin_type_overrides={"U1.$RESET$":"OP"})
+            self.assertEqual(report["pin_type_overrides"][0]["new_type"],"OP")
+            self.assertTrue(any(f["rule"]=="UNKNOWN_DRIVER_RATING" and f["net"]=="RESET" for f in report["findings"]))
+            self.assertFalse(report["budgets"])
+            for invalid in (["U1.$RESET$=WRONG"],["U1=OP"],["U1.P=OP","u1.p=PS"]):
+                with self.assertRaises(ValueError):parse_pin_type_overrides(invalid)
+            with self.assertRaises(ValueError):apply_pin_type_overrides(sdf,{"U99.X":"OP"})
+            ambiguous=replace(sdf,nets=dict(nets,OTHER=[Pin("U1","PS","$RESET$")]))
+            with self.assertRaises(ValueError):apply_pin_type_overrides(ambiguous,{"U1.$RESET$":"OP"})
         def test_timing_sort(self):
             # Net A has independent drivers; B falls between them.
             # No-source and no-measurement rows must sort last.
@@ -2495,7 +2575,8 @@ def routed_net_labels(internal_net, layout_nets):
 
 def routed_timing(sdf, switches=None, bom=None, velocity=150., slow=140., fast=172.,
                   via_delay=0., clock_mhz=12., review_skew=1., warning_skew=2.,
-                  edge_ns=None, headers=None):
+                  edge_ns=None, headers=None, pin_type_overrides=None):
+    sdf,applied_pin_types=apply_pin_type_overrides(sdf,pin_type_overrides)
     require(sdf.source_format=="pdsprj","Routed timing needs a placed/routed .pdsprj, not SDF")
     require(all(math.isfinite(x) for x in (velocity,slow,fast,via_delay,clock_mhz,review_skew,warning_skew))
             and 0<slow<=velocity<=fast and via_delay>=0 and clock_mhz>0
@@ -2687,14 +2768,15 @@ def routed_timing(sdf, switches=None, bom=None, velocity=150., slow=140., fast=1
                               analysed_nets=len(rows),power_groups_skipped=skipped_power,no_source=no_source,
                               incomplete_topology=sum(bool(r["topology_unreachable"]) for r in rows),
                               driver_receiver_paths=len(all_paths),levels=dict(levels)),
-                switch_settings=settings,notes=notes+[
+                switch_settings=settings,notes=pin_type_notes(applied_pin_types)+notes+[
                    "NET is the pad-verified Proteus PCB net name, not the native parser's internally generated group ID. A + separates copper nets joined by configured switches. JSON internal_net and aliases retain internal schematic identifiers.",
                    "Copper centreline shortest paths only. Delays ignore device/gate propagation, setup/hold, capacitive load, reflection/return paths, and off-board wiring.",
                    "Layer IDs 0 (top), 15 (bottom) and observed inner layers; full-layer plated vias. Per layer transition delay is user-configured (default zero). Via stubs, planes/pours and unmodelled layers are not analysed. Layouts with no recognised via table are unsupported.",
                    "Closed DIP contacts join layout nets with zero estimated internal delay. External/header and three-state/bidirectional sources are candidates, not guaranteed active drivers.",
                    "Only connected placed pad centres on exact trace segments are joined. Missing paths mean incomplete data or routing, not a pass. Skew thresholds are screening values, not timing closure.",
                    "Parallel path comparisons assume simultaneous launches only for geometric comparison; not a bus timing or glitch-width prediction."],
-                nets=rows,parallel_paths=comparisons)
+                nets=rows,parallel_paths=comparisons,
+                **({"pin_type_overrides":applied_pin_types} if applied_pin_types else {}))
 
 
 TIMING_SORT_FIELDS = {"min": "min_delay_ns", "max": "max_delay_ns",
@@ -2835,6 +2917,8 @@ def main(argv=None):
                    help="Possible external signal source connector (repeatable)")
     p.add_argument("--bom",help="Proteus BOM CSV with References and Stock Code columns")
     p.add_argument("--switch",action="append",default=[],metavar="REF=1,7",help="Override SETPOINT; positions closed")
+    p.add_argument("--pin-type",action="append",default=[],metavar="REF.LOGICAL_PIN=TYPE",
+                   help="Override exact pin electrical type (IP, OP, IO, TS, PS, PP); repeatable, analysis only")
     p.add_argument("--input-load",action="append",default=[],metavar="PART.PIN=LOW,HIGH",help="Override input load in mA; part can be reference or fitted type")
     p.add_argument("--output-drive",action="append",default=[],metavar="PART.PIN=LOW,HIGH",help="Override output capability in mA")
     p.add_argument("--threshold",type=float,default=.8,help="Margin report threshold, default 0.8")
@@ -2849,6 +2933,8 @@ def main(argv=None):
     p.add_argument("--board-group")
     p.add_argument("--bom")
     p.add_argument("--switch",action="append",default=[],metavar="REF=1,7")
+    p.add_argument("--pin-type",action="append",default=[],metavar="REF.LOGICAL_PIN=TYPE",
+                   help="Override exact pin electrical type (IP, OP, IO, TS, PS, PP); repeatable, analysis only")
     p.add_argument("--external-header",action="append",default=[],metavar="REF")
     p.add_argument("--velocity",type=float,default=150.,help="Nominal PCB propagation velocity, mm/ns")
     p.add_argument("--slow-velocity",type=float,default=140.,help="Slow PCB velocity, mm/ns")
@@ -2891,14 +2977,17 @@ def main(argv=None):
             if args.ascending and not args.sort:
                 raise ValueError("--ascending requires --sort")
             sdf=read_input(args.project,args.board_group)
+            pin_types=parse_pin_type_overrides(args.pin_type)
             r=routed_timing(sdf,dict(map(parse_switch,args.switch)),read_bom(args.bom) if args.bom else None,
                             args.velocity,args.slow_velocity,args.fast_velocity,args.via_delay_ns,
-                            args.clock_mhz,args.review_skew_ns,args.warning_skew_ns,args.edge_ns,args.external_header)
+                            args.clock_mhz,args.review_skew_ns,args.warning_skew_ns,args.edge_ns,args.external_header,
+                            pin_type_overrides=pin_types)
             if args.compare:
                 old=read_input(args.compare,args.board_group)
                 prev=routed_timing(old,dict(map(parse_switch,args.switch)),None,
                                    args.velocity,args.slow_velocity,args.fast_velocity,args.via_delay_ns,
-                                   args.clock_mhz,args.review_skew_ns,args.warning_skew_ns,args.edge_ns,args.external_header)
+                                   args.clock_mhz,args.review_skew_ns,args.warning_skew_ns,args.edge_ns,args.external_header,
+                            pin_type_overrides=pin_types)
                 r["revision_comparison"]=compare_routed_timing(prev,r)
             if args.json:print(json.dumps(sort_timing_json(r,args.sort,args.ascending),indent=2))
             else:
@@ -2915,7 +3004,8 @@ def main(argv=None):
             r=audit(read_input(args.sdf,args.board_group),read_bom(args.bom) if args.bom else None,
                     dict(map(parse_switch,args.switch)),args.threshold,
                     dict(map(parse_rating,args.input_load)),dict(map(parse_rating,args.output_drive)),
-                    args.include_virtual,not args.no_assume_ls,args.clock_load_threshold,args.external_header)
+                    args.include_virtual,not args.no_assume_ls,args.clock_load_threshold,args.external_header,
+                    pin_type_overrides=parse_pin_type_overrides(args.pin_type))
             if args.json:
                 print(json.dumps(r,indent=2))
             else:
