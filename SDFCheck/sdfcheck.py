@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MegaWang SDF checker, v2.1. Python 3.10+, standard library only.
+"""MegaWang SDF checker, v2.2. Python 3.10+, standard library only.
 
 Audit a LOGICAL export or native Proteus project, with optional routed BOM:
   python sdfcheck.py audit APU.pdsprj
@@ -31,8 +31,13 @@ Native project input obtains direction from embedded device definitions,
 stock codes from component properties, and placed package references from
 validated ROOT.LYT package ID/footprint/reference records. Debug/virtual
 groups are excluded by default. With one named non-debug board group,
-the group is inferred and unexpected placed components are flagged;
+the group is inferred (or from a unique group among placed packages)
+and unexpected placed components are flagged;
 --board-group can override (use '*' to include all non-debug groups). Intended but not yet placed packages remain part of the audit.
+Hierarchy support: one level of translated instances of a repeated
+template per parent sheet; resolves CDB source identities, compiled
+references, and exact translated child-port coordinates. Unknown or
+ambiguous hierarchy layouts, including nesting, are rejected.
 Unsupported format, ambiguous directions or unmatched component records
 fail closed: fall back to the original SDF reader. Native bus expansions
 and implicit multi-unit supply pins are not reconstructed; mixed-format
@@ -74,7 +79,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "2.1"
+VERSION = "2.2"
 # Profiles use low/high current magnitudes. Pattern matches logical pin spelling.
 # Source references: TI SN74LS00/04/08/10/11/20/32/74A/85/138/139A/153/157/
 # 161A/164/244/251/273/283/373/682, recommended operating and electrical tables.
@@ -317,12 +322,19 @@ class Reader:
 def parse_native_cdb(data):
     r = Reader(data)
     require(r.u32() == 9, "Unsupported CDB version")
-    # Root hierarchy and sheet table: observed in CDB v9 with one root.
-    require(r.u32() == 1, "Only single root supported")
-    r.ints(2)
-    require(r.string() == "ROOT", "Unexpected CDB root")
-    require(r.take(1) == b"\0", "Unexpected root delimiter")
-    r.ints(2)
+    # Root instance directory: one record per compiled hierarchy instance.
+    root_count=r.u32()
+    require(0 < root_count < 10000, "Invalid hierarchy instance count")
+    roots=[]
+    for _ in range(root_count):
+        h=r.ints(2)
+        name=r.string()
+        require(r.take(1)==b"\0","Unexpected root delimiter")
+        tail=r.ints(2)
+        roots.append(dict(header=h,name=name,tail=tail))
+    require(roots[0]["name"]=="ROOT" and [r["header"][0] for r in roots]==list(range(1,root_count+1)),
+            "Unexpected CDB hierarchy directory")
+    require(len({r["name"] for r in roots})==root_count,"Duplicate hierarchy instance name")
     require(r.u32() == 1, "Unexpected sheet-table marker")
     sheet_count = r.u32()
     require(0 < sheet_count < 1000, "Invalid sheet count")
@@ -331,7 +343,10 @@ def parse_native_cdb(data):
         h = r.ints(3)
         name = r.string()
         tail = r.ints(2)
-        sheets.append({"header": h, "name": name, "tail": tail})
+        require(0<=h[2]<=root_count,"Invalid compiled sheet instance")
+        sheets.append({"header": h, "name": name, "tail": tail, "root": roots[h[2]-1] if h[2] else roots[0]})
+    sheet_by_id={x["header"][0]:x for x in sheets}
+    require(len(sheet_by_id)==len(sheets),"Duplicate compiled sheet ID")
     entities = {}
     count = r.u32()
     require(0 < count < 100000, "Invalid entity count")
@@ -342,12 +357,21 @@ def parse_native_cdb(data):
         require(n < 10000, f"Invalid pin count for {ref}")
         pinmap = [tuple((r.string(), r.string())) for _ in range(n)]
         tail = r.ints(3)
-        key = ref if ref not in entities else f"{ref}#eid{h[0]}"
+        require(h[1] in sheet_by_id,"Entity on unknown compiled sheet")
+        instance=sheet_by_id[h[1]]["root"]["name"]
+        prefix="" if instance=="ROOT" else instance+"_"
+        key = prefix+ref
+        if key in entities or not ref:
+            key=f"{key}#eid{h[0]}"
         require(key not in entities, f"Duplicate entity identity {key}")
-        entities[key] = {"ref": ref, "id": h[0], "header": h, "pins": pinmap,
+        entities[key] = {"ref": ref, "instance":instance, "id": h[0], "header": h, "pins": pinmap,
                          "package_id": tail[1], "tail": tail}
     require(r.take(15) == bytes.fromhex("010000000100000000000001000000"),
             "Unexpected package-table prefix")
+    package_instances=defaultdict(set)
+    for e in entities.values():
+        if e["package_id"]:
+            package_instances[e["package_id"]].add(e["instance"])
     packages = {}
     count = r.u32()
     require(0 < count < 100000, "Invalid package count")
@@ -358,15 +382,57 @@ def parse_native_cdb(data):
         require(n >= 4, "Invalid property length")
         raw = r.take(n-4).decode("cp1252")
         props = dict(re.findall(r"\{([^=\n{}]+)=([^}]*)\}", raw))
-        require(ref not in packages, f"Duplicate package {ref}")
-        packages[ref] = {"id": h[0], "model": model, "value": value,
+        instances=package_instances.get(h[0],{"ROOT"})
+        require(len(instances)==1,f"Package {ref} spans hierarchy instances")
+        instance=next(iter(instances))
+        key=ref if instance=="ROOT" else instance+"_"+ref
+        require(key not in packages, f"Duplicate package {key}")
+        packages[key] = {"id": h[0], "layout_ref":ref, "instance":instance, "model": model, "value": value,
                          "footprint": footprint, "properties": props}
     require(r.take(4) == b"\0"*4 and r.pos == len(data),
             "Unexpected bytes after package table")
     return sheets, entities, packages
 
 
-def parse_native_dsn(b, entities):
+def resolve_native_subports(blocks, ports):
+    """Associate each child port with its translated template instance.
+    Some port records are stored after all instance records, rather
+    than within their owning block. Require an exact coordinate
+    translation and a unique bijection across the repeated blocks.
+    """
+    result=[]
+    by_sheet=defaultdict(list)
+    for sheet,instance,template,origin in blocks:
+        by_sheet[sheet].append((instance,template,origin))
+    port_groups=defaultdict(list)
+    for sheet,label,kind,position,ptr in ports:
+        port_groups[sheet,label,kind].append((position,ptr))
+    for (sheet,label,kind),rows in port_groups.items():
+        bs=by_sheet[sheet]
+        require(bs and len({t for _,t,_ in bs})==1 and len(rows)==len(bs),
+                f"Unsupported subcircuit port layout for {label}; use SDF export")
+        points=dict(rows)
+        require(len(points)==len(rows),"Duplicate child port coordinates")
+        x,y=bs[0][2]
+        candidates=[]
+        for px,py in points:
+            dx,dy=px-x,py-y
+            translated=[(ox+dx,oy+dy) for _,_,(ox,oy) in bs]
+            if len(set(translated))==len(bs) and set(translated)==points.keys():
+                candidates.append(translated)
+        require(len(candidates)==1,f"Ambiguous subcircuit ownership for {label}; use SDF export")
+        for (instance,template,_),point in zip(bs,candidates[0]):
+            result.append((instance,template,label,points[point]))
+    return result
+
+
+def parse_native_dsn(b, entities, sheet_spans=None, source_entities=None):
+    def sheet_at(p):
+        if sheet_spans is None:return 0
+        return next((sid for sid,start,end in sheet_spans if start<=p<end),None)
+    def in_scope(p):
+        return sheet_at(p) is not None
+
     def u32(p):
         return struct.unpack_from("<I", b, p)[0]
 
@@ -393,6 +459,7 @@ def parse_native_dsn(b, entities):
     texts = {}
     for match in re.finditer(b"\xff", b):
         p = match.start()
+        if not in_scope(p):continue
         try:
             texts[p] = read_text(p)
         except recoverable:
@@ -421,6 +488,7 @@ def parse_native_dsn(b, entities):
     wires = {}
     for match in re.finditer(b"\x00\x1d\x00\x00\x00|\x01\x21\x00\x00\x00", b):
         p = match.start()
+        if not in_scope(p):continue
         try:
             wires[p] = read_wire(p)
         except recoverable:
@@ -432,7 +500,6 @@ def parse_native_dsn(b, entities):
         if style != "COMPONENT ID":
             continue
         try:
-            require(ref in entities, "Missing CDB entity")
             fields = {}
             for expected in ("COMPONENT VALUE", "SUBCKT NAME", "PROPERTIES"):
                 q, value, style = read_text(q)
@@ -448,8 +515,18 @@ def parse_native_dsn(b, entities):
             transform = u32(q+8)
             eid = u32(q+12)
             q += 25
-            pins = entities[ref]["pins"]
-            require(eid == entities[ref]["id"], "CDB/DSN identity mismatch")
+            if source_entities is not None:
+                key=(sheet_at(p),eid)
+                require(key in source_entities,"Missing source entity")
+                ref=source_entities[key]
+                entity=entities[ref]
+                # For repeated sheets compiled references can differ.
+                require(eid==entity["header"][3],"CDB/DSN source identity mismatch")
+            else:
+                require(ref in entities,"Missing CDB entity")
+                entity=entities[ref]
+                require(eid==entity["id"],"CDB/DSN identity mismatch")
+            pins = entity["pins"]
             require(count == len(pins), "CDB/DSN pin count mismatch")
             ptrs = [u32(q+4*i) for i in range(count)]
             require(all(x == 0 or x in wires for x in ptrs),
@@ -482,7 +559,7 @@ def parse_native_dsn(b, entities):
     junctions = 0
     for match in re.finditer(b"\x01", b):
         p = match.start()
-        if p+25 > len(b):
+        if not in_scope(p) or p+25 > len(b):
             continue
         pointers = struct.unpack_from("<4I", b, p+9)
         if not pointers[0] or any(x not in wires for x in pointers if x):
@@ -520,6 +597,17 @@ def parse_native_dsn(b, entities):
         raw_labels[ptr].update(v.upper() for v in labels if v)
     unattached_terminals = []
     terminals = []
+    subports=[]
+    port_records=[]
+    subblocks=[]
+    for p,(q,value,style) in texts.items():
+        if style=="SUBCKT ID":
+            end,template,sty=read_text(q)
+            require(sty=="SUBCKT NAME","Unknown subcircuit name record")
+            end,_,sty=read_text(end)
+            require(sty=="PROPERTIES" and b[end:end+5]==bytes(4)+b"\x10",
+                    "Unknown subcircuit position record")
+            subblocks.append((sheet_at(p),value,template,xy(end+5)))
     for p, (q, value, style) in texts.items():
         if style != "TERMINAL LABEL":
             continue
@@ -531,13 +619,20 @@ def parse_native_dsn(b, entities):
                 unattached_terminals.append(value)
             continue
         wire_holders[ptr]+=1
-        m = list(re.finditer(rb"\$TER[A-Z0-9]+", b[max(0,p-100):p]))
+        m = list(re.finditer(rb"\$(?:TER|SCP)[A-Z0-9]+", b[max(0,p-100):p]))
         device = m[-1][0] if m else b""
+        if device.startswith(b"$SCP"):
+            require(value and m[-1].end()+max(0,p-100)+6==p,
+                    "Unknown child-facing port record")
+            port_records.append((sheet_at(p),value.upper(),device,xy(max(0,p-100)+m[-1].start()-14),ptr))
+            continue
         if not value:
             value = {b"$TERPOWER": "VCC/VDD", b"$TERGROUND": "GND"}.get(device, "")
         if value:
             raw_labels[ptr].add(value.upper())
             terminals.append((ptr,value.upper(),device.decode("ascii")))
+
+    subports=resolve_native_subports(subblocks,port_records)
 
     # Join equivalently named terminals/labels, after local wire joins.
     label_wires = {}
@@ -556,10 +651,10 @@ def parse_native_dsn(b, entities):
         for pin, p in c["pin_wires"].items():
             if p:
                 group = f"wire:{root(p):x}"
-            elif pin in ("VCC", "GND"):
+            elif pin in ("VCC", "VDD", "GND"):
                 # Explicitly listed power pins with no DSN wire; inferred
                 # from their conventional names, not from library pin types.
-                label = "VCC/VDD" if pin == "VCC" else "GND"
+                label = "VCC/VDD" if pin in ("VCC", "VDD") else "GND"
                 group = f"wire:{root(label_wires[label]):x}" if label in label_wires else f"implicit:{label}"
             else:
                 group = f"unconnected:{ref}:{pin}"
@@ -570,8 +665,145 @@ def parse_native_dsn(b, entities):
             "wire_count": len(wires), "junction_count": junctions,
             "instrument_links": instrument_links, "unattached_terminals": unattached_terminals,
             "terminals": [(f"wire:{root(p):x}",name,kind) for p,name,kind in terminals],
+            "subports": [(instance,template,name,f"wire:{root(p):x}") for instance,template,name,p in subports],
             "wire_holder_counts": {str(n):sum(wire_holders[p]==n for p in wires) for n in sorted({wire_holders[p] for p in wires})}}
 
+
+
+def native_sheet_directory(data):
+    """Version-917 DSN footer directory: source sheet ID, length-prefixed
+    name, flags and absolute offset of each ISIS CIRCUIT FILE record."""
+    signature=b"ISIS CIRCUIT FILE\x1a"
+    headers=[m.start() for m in re.finditer(re.escape(signature),data)]
+    require(len(headers)>=2,"Missing native schematic sheet directory")
+    p=headers[-1]
+    obj=data.index(b"OBJECT DATA\0",p)
+    r=Reader(data)
+    r.pos=obj+len(b"OBJECT DATA\0")
+    require(r.take(9)==bytes.fromhex("0000000001000000ff"),"Unknown DSN directory marker")
+    count=struct.unpack("<H",r.take(2))[0]
+    require(count==len(headers),"DSN directory/header count mismatch")
+    entries={}
+    for _ in range(count):
+        sid=r.u32()
+        name=r.string()
+        flags=struct.unpack("<H",r.take(2))[0]
+        start=r.u32()
+        require(sid not in entries and start in headers,"Invalid DSN sheet entry")
+        end=next((x for x in headers if x>start),len(data))
+        entries[sid]=dict(id=sid,name=name,flags=flags,start=start,end=end)
+    require({x["start"] for x in entries.values()}==set(headers),"Missing or duplicate DSN sheet offset")
+    return entries
+
+
+def parse_native_hierarchy(data,sheets,entities):
+    """Flatten the compiled CDB instance directory. DSN wire addresses
+    belong to a source sheet, not a compiled instance, so resolve each
+    instance separately and only join across explicit hierarchy ports
+    or global power rails. Never merge repeated local labels by name."""
+    directory=native_sheet_directory(data)
+    instances=defaultdict(list)
+    for sh in sheets:
+        instances[sh["root"]["name"]].append(sh)
+    decoded={}
+    for instance,ss in instances.items():
+        by_id={sh["header"][0]:sh["header"][1] for sh in ss}
+        require(set(by_id.values())<=directory.keys(),"CDB sheet missing from DSN directory")
+        source={}
+        for ref,e in entities.items():
+            if e["header"][1] not in by_id or not e["pins"] and not e["package_id"]:
+                continue
+            key=(by_id[e["header"][1]],e["header"][3])
+            require(key not in source,"Ambiguous source sheet/entity mapping")
+            source[key]=ref
+        spans=[(i,directory[i]["start"],directory[i]["end"]) for i in sorted(set(by_id.values()))]
+        decoded[instance]=parse_native_dsn(data,entities,spans,source)
+    # Flatten with a union-find over (instance, local connected group).
+    parent={}
+    def node(instance,group):
+        t=instance,group
+        parent.setdefault(t,t)
+        return t
+    def root(v):
+        while parent[v]!=v:
+            parent[v]=parent[parent[v]]
+            v=parent[v]
+        return v
+    def join(a,b):
+        a,b=root(a),root(b)
+        if a!=b:parent[max(a,b)]=min(a,b)
+    bylabel={}
+    global_power={}
+    for scope,d in decoded.items():
+        for g in d["pin_groups"].values():node(scope,g)
+        for g,labels in d["labels"].items():
+            v=node(scope,g)
+            for label in labels:
+                require((scope,label) not in bylabel or bylabel[scope,label]==v,
+                        f"Duplicate scoped label {scope}:{label}")
+                bylabel[scope,label]=v
+                if label in POWER_NAMES:
+                    if label in global_power:join(v,global_power[label])
+                    else:global_power[label]=v
+        for g in d["pin_groups"].values():
+            if g.startswith("implicit:"):
+                label=g.split(":",1)[1]
+                v=node(scope,g)
+                if label in global_power:join(v,global_power[label])
+                else:global_power[label]=v
+    links=[]
+    for scope,d in decoded.items():
+        # All observed child IDs are direct children of ROOT. Nested
+        # hierarchies are deliberately rejected rather than guessed.
+        for child,template,label,g in d["subports"]:
+            require(scope=="ROOT" and child in decoded,f"Unsupported nested/unmatched instance {scope}/{child}")
+            require(any(directory[sh["header"][1]]["name"]==template for sh in instances[child]),
+                    f"Subcircuit {child} references unexpected template {template}")
+            require((child,label) in bylabel,f"Subcircuit {child}: unmatched port {label}")
+            join(node(scope,g),bylabel[child,label])
+            links.append((scope,child,label))
+    require(set(decoded)-{"ROOT"}=={x[1] for x in links},"Missing subcircuit instance port links")
+    # Parent signal names take precedence. For truly local nets, keep a
+    # scoped alias; this must not match another instance's unqualified name.
+    all_labels=defaultdict(set)
+    child_labels=defaultdict(set)
+    for scope,d in decoded.items():
+        for g,labels in d["labels"].items():
+            v=root(node(scope,g))
+            for label in labels:
+                if scope=="ROOT" or label in POWER_NAMES:all_labels[v].add(label)
+                else:child_labels[v].add(scope+"_"+label)
+    for label,v in global_power.items():
+        all_labels[root(v)].add(label)
+    for v,labels in child_labels.items():
+        if not all_labels[v]:all_labels[v].update(labels)
+    def group(scope,g):return repr(root(node(scope,g)))
+    components={};pin_groups={};terminals=[];errors=[];holders=defaultdict(int)
+    for scope,d in decoded.items():
+        errors.extend(f"{scope}: {x}" for x in d["errors"])
+        for ref,c in d["components"].items():
+            entity=entities[ref]
+            newref=ref
+            if not entity["package_id"]:
+                require(not entity["ref"] and c["model"].startswith("$I"),
+                        f"Unknown unpackaged schematic component {ref}")
+                newref=f"{c['model']}#{entity['header'][3]:04X}"
+                if scope!="ROOT":newref=scope+"_"+newref
+                require(newref not in entities,"Duplicate synthetic instrument reference")
+                entities[newref]=entities.pop(ref)
+            require(newref not in components,"Duplicate flattened component")
+            components[newref]=c
+            for pin in c["pin_wires"]:
+                pin_groups[newref,pin]=group(scope,d["pin_groups"][ref,pin])
+        if scope=="ROOT":
+            terminals.extend((group(scope,g),name,kind) for g,name,kind in d["terminals"])
+        for k,n in d["wire_holder_counts"].items():holders[k]+=n
+    return dict(components=components,pin_groups=pin_groups,labels={repr(v):sorted(labels) for v,labels in all_labels.items()},
+                errors=errors,terminals=terminals,wire_count=sum(d["wire_count"] for d in decoded.values()),
+                junction_count=sum(d["junction_count"] for d in decoded.values()),
+                instrument_links=sum(d["instrument_links"] for d in decoded.values()),
+                unattached_terminals=[f"{scope}:{v}" for scope,d in decoded.items() for v in d["unattached_terminals"]],
+                wire_holder_counts=dict(holders),hierarchy_instances=sorted(decoded),hierarchy_port_links=links)
 
 
 # Codes verified against the APU logical SDF for all matching model pins.
@@ -623,6 +855,13 @@ def native_pin_kinds(data, components):
     return result
 
 
+def native_layout_markers(ref, package):
+    footprint=package["footprint"].encode("cp1252")
+    for name in sorted({ref,package.get("layout_ref",ref)}):
+        r=name.encode("cp1252")
+        yield struct.pack("<IH",package["id"],len(footprint))+footprint+b"\xff"+struct.pack("<I",len(r))+r
+
+
 def native_placements(data, packages):
     """Scan version-917 layout package records for CDB id, footprint and
     length-prefixed reference together, rather than searching bare strings.
@@ -634,10 +873,7 @@ def native_placements(data, packages):
         footprint = package["footprint"].encode("cp1252")
         if not footprint or footprint.upper() == b"NULL":
             continue
-        refbytes = ref.encode("cp1252")
-        marker = (struct.pack("<IH",package["id"],len(footprint)) + footprint
-                  + b"\xff" + struct.pack("<I",len(refbytes)) + refbytes)
-        count = data.count(marker)
+        count=sum(data.count(marker) for marker in native_layout_markers(ref,package))
         require(count <= 1, f"{ref}: ambiguous placed package records")
         if count:
             placed.add(ref)
@@ -650,8 +886,11 @@ def native_select_packages(packages, placed, board_group=None):
                 and p["properties"].get("GROUP","").upper() != "DEBUG"}
     groups = {packages[r]["properties"].get("GROUP","") for r in nondebug} - {""}
     inferred = False
+    placed_groups={packages[r]["properties"].get("GROUP","") for r in placed & nondebug}-{""}
     if board_group is None and len(groups) == 1:
         board_group, inferred = next(iter(groups)), True
+    elif board_group is None and len(placed_groups)==1:
+        board_group, inferred = next(iter(placed_groups)), True
     if board_group is not None and board_group != "*":
         require(board_group in groups, f"No native board group {board_group!r}; available: {sorted(groups)}")
         intended = {r for r in nondebug if packages[r]["properties"].get("GROUP","") == board_group}
@@ -660,6 +899,17 @@ def native_select_packages(packages, placed, board_group=None):
     # Unexpectedly placed simulation/non-selected packages are still actual
     # hardware and must not silently disappear from the electrical audit.
     return intended, board_group, inferred
+
+
+def native_pad_names(pad):
+    """CDB stores ganged physical pads as e.g. 11/33."""
+    if not pad:
+        return ()
+    names=tuple(pad.split("/"))
+    require(all(names) and len(set(names))==len(names) and
+            (len(names)==1 or all(x.isdecimal() for x in names)),
+            f"Unsupported CDB pad map {pad!r}")
+    return names
 
 
 def read_project(path, board_group=None, mode="logical"):
@@ -671,9 +921,10 @@ def read_project(path, board_group=None, mode="logical"):
             require(stamp is not None and stamp.get("RELEASE") == "902" and
                     stamp.get("FILEVER") == "917",
                     "Unsupported Proteus project (tested RELEASE=902 FILEVER=917); export SDF instead")
-            _, entities, packages = parse_native_cdb(z.read("ROOT.CDB"))
+            sheets, entities, packages = parse_native_cdb(z.read("ROOT.CDB"))
             data = z.read("ROOT.DSN")
-            d = parse_native_dsn(data, entities)
+            hierarchical=len({sh["root"]["name"] for sh in sheets})>1
+            d = parse_native_hierarchy(data,sheets,entities) if hierarchical else parse_native_dsn(data,entities)
             kinds = native_pin_kinds(data, d["components"])
             if "ROOT.LYT" in z.namelist():
                 placed = native_placements(z.read("ROOT.LYT"), packages)
@@ -685,7 +936,7 @@ def read_project(path, board_group=None, mode="logical"):
     require(not d["errors"], "Native schematic decode incomplete: " + "; ".join(d["errors"][:10]))
     require(set(d["wire_holder_counts"]) <= {"2"},
             f"Unsupported native wire-holder structure {d['wire_holder_counts']}; use SDF export")
-    expected={ref for ref,e in entities.items() if e["package_id"]}
+    expected={ref for ref,e in entities.items() if e["package_id"] or (hierarchical and e["pins"] and not e["ref"])}
     require(bool(d["components"]) and expected==set(d["components"]),
             "Native DSN/CDB component coverage incomplete; use SDF export. "
             f"Missing: {sorted(expected-set(d['components']))[:12]}")
@@ -716,6 +967,11 @@ def read_project(path, board_group=None, mode="logical"):
     ref_packages = {}
     for ref,c in d["components"].items():
         pkg = pkg_by_id.get(entities[ref]["package_id"])
+        if pkg is None and hierarchical and not entities[ref]["package_id"]:
+            if mode=="logical":
+                props=dict(c["properties"],PACKAGE="NULL",NATIVE_HARDWARE="0",NATIVE_PLACED="0")
+                parts[ref]=Part(ref,c["model"],c["value"],props)
+            continue
         require(pkg is not None, f"{ref}: schematic component without package record")
         ref_packages[ref] = pkg
         package = packages[pkg]
@@ -741,8 +997,14 @@ def read_project(path, board_group=None, mode="logical"):
                 props["PINSWAP"]=",".join(pads[x.strip()] for x in swap)
             m=package["model"] or c["model"]
             value=package["value"] if package["model"] else c["value"]
+            if m==c["value"] and value==c["model"]:
+                m,value=c["model"],c["value"]
             parts[pkg] = Part(pkg,m,value,props)
     info["ref_packages"]=ref_packages
+    if hierarchical:
+        notes.append("Native hierarchy expanded using compiled source identities and exact translated subcircuit port coordinates.")
+        info["hierarchy_instances"]=d["hierarchy_instances"]
+        info["hierarchy_port_links"]=d["hierarchy_port_links"]
     # Logical pin to native connected group; the CDB records supply pad
     # mapping for a physical view. Do not treat bus symbols as scalar pins.
     groups = defaultdict(list)
@@ -757,12 +1019,15 @@ def read_project(path, board_group=None, mode="logical"):
             pp = Pin(ref,kind,pin)
         else:
             pad = dict(entities[ref]["pins"]).get(pin,"")
-            if not pad:
+            if not pad or ref not in ref_packages:
                 continue
-            pp=Pin(ref_packages[ref],kind,pad)
-            require(pp.identity not in physical_seen or physical_seen[pp.identity]==group,
-                    f"Conflicting physical pad mapping: {pp.label}")
-            physical_seen[pp.identity]=group
+            for name in native_pad_names(pad):
+                pp=Pin(ref_packages[ref],kind,name)
+                require(pp.identity not in physical_seen or physical_seen[pp.identity]==group,
+                        f"Conflicting physical pad mapping: {pp.label}")
+                physical_seen[pp.identity]=group
+                groups[group].append(pp)
+            continue
         groups[group].append(pp)
     info["skipped_bus_symbols"]=skipped_bus
     # Choose descriptive primary aliases deterministically, preferring
@@ -1348,6 +1613,9 @@ def print_audit(r, all_loads=False):
     print(f"SDF CHECK {r['version']}: {r['path']}")
     print(f"{r['mode']}: {r['parts']} parts ({r['ignored_virtual']} virtual excluded); "
           f"{r['original_nets']} raw / {r['effective_nets']} effective nets")
+    if r.get("native",{}).get("hierarchy_instances"):
+        print(f"Hierarchy: {', '.join(r['native']['hierarchy_instances'])}; "
+              f"{len(r['native']['hierarchy_port_links'])} parent-to-child port links.")
     if r.get("placement"):
         pl=r["placement"]
         print(f"PCB: {pl['placed_package_count']} placed / {pl['intended_package_count']} intended packages; "
@@ -1488,6 +1756,41 @@ def selftest():
             self.assertEqual(native_select_packages(packs,{"U1","DU1"}),({"U1"},"APU",True))
             with self.assertRaises(FormatError):
                 native_placements(lay+marker,packs)
+        def test_translated_hierarchy_ports(self):
+            # Port records may be stored after all SUBCKT IDs. Record
+            # order is deliberately permuted; only geometry determines
+            # the instance. Named ports in one shared template.
+            blocks=[(1,"SUB1","CHAN",(100,100)),(1,"SUB2","CHAN",(400,170)),
+                    (1,"SUB3","CHAN",(800,230))]
+            ports=[(1,"VOLUME",b"$SCPINPUT",(805,250),30),
+                   (1,"VOLUME",b"$SCPINPUT",(105,120),10),
+                   (1,"VOLUME",b"$SCPINPUT",(405,190),20),
+                   (1,"POSITION",b"$SCPOUTPUT",(490,200),21),
+                   (1,"POSITION",b"$SCPOUTPUT",(890,260),31),
+                   (1,"POSITION",b"$SCPOUTPUT",(190,130),11)]
+            self.assertEqual(set(resolve_native_subports(blocks,ports)),
+                             {("SUB1","CHAN","VOLUME",10),("SUB2","CHAN","VOLUME",20),
+                              ("SUB3","CHAN","VOLUME",30),("SUB1","CHAN","POSITION",11),
+                              ("SUB2","CHAN","POSITION",21),("SUB3","CHAN","POSITION",31)})
+            with self.assertRaises(FormatError):
+                resolve_native_subports(blocks,ports[:-1])
+            ports[-1]=(1,"POSITION",b"$SCPOUTPUT",(191,130),11)
+            with self.assertRaises(FormatError):
+                resolve_native_subports(blocks,ports)
+        def test_native_ganged_pads_and_board_group(self):
+            self.assertEqual(native_pad_names("11/33"),("11","33"))
+            with self.assertRaises(FormatError):
+                native_pad_names("11/11")
+            packs={"U1":{"id":1,"footprint":"DIL","properties":{"GROUP":"Audio"}},
+                   "U2":{"id":2,"footprint":"DIL","properties":{"GROUP":"Video"}},
+                   "SUB1_U3":{"id":3,"layout_ref":"U3","footprint":"DIL","properties":{"GROUP":"Audio"}}}
+            self.assertEqual(native_select_packages(packs,{"U1"}),({"U1","SUB1_U3"},"Audio",True))
+            raw=list(native_layout_markers("SUB1_U3",packs["SUB1_U3"]))
+            self.assertEqual(len(raw),2)
+            self.assertEqual(native_placements(b"PCB LAYOUT FILE\x1a"+raw[0],packs),{"SUB1_U3"})
+            self.assertEqual(native_placements(b"PCB LAYOUT FILE\x1a"+raw[1],packs),{"SUB1_U3"})
+            with self.assertRaises(FormatError):
+                native_placements(b"PCB LAYOUT FILE\x1a"+b"".join(raw),packs)
         def test_reject_unknown_native_version(self):
             with tempfile.TemporaryDirectory() as td:
                 path=Path(td)/"future.pdsprj"
@@ -1577,11 +1880,20 @@ def validate_native_fixture(project, logical=None, physical=None, bom_path=None,
                            tuple(sorted(x["unknown_inputs"])),tuple(sorted(x["additional_connections"])),
                            tuple(sorted((v["pin"],v["low_ma"],v["high_ma"]) for v in x["load_details"])))
                           for x in report["budgets"])
+        # SDF without a placement BOM cannot run native placement rules.
+        # Compare only common checks; report the native-only review separately.
+        placement_rules={"UNEXPECTED_PLACED_COMPONENT","UNPLACED_DRIVER_DEPENDENCY","SIMULATION_SHARED_DRIVER"}
+        comparable_placement=bool(ra["placement"] and rb["placement"])
         def rule_counts(report):
             out=defaultdict(int)
             for f in report["findings"]:
-                out[(f["severity"],f["rule"])]+=1
+                if comparable_placement or f["rule"] not in placement_rules:
+                    out[(f["severity"],f["rule"])]+=1
             return dict(out)
+        if not comparable_placement:
+            native_only=sum(f["rule"] in placement_rules for f in rb["findings"])
+            if native_only:
+                print(f"  {native_only} native-only placement findings (no placement BOM supplied)")
         budgets_ok=budget_signature(ra)==budget_signature(rb)
         audit_ok=budgets_ok and rule_counts(ra)==rule_counts(rb) and ra["switches"]==rb["switches"]
         print(f"  audit budgets, rule counts, DIP settings: {'PASS' if audit_ok else 'FAIL'} "
@@ -1657,9 +1969,9 @@ def layout_footprint(data, footprint):
 
 
 def layout_package_pads(data, ref, package, definition):
-    f, r = package["footprint"].encode("cp1252"),ref.encode("cp1252")
-    marker=struct.pack("<IH",package["id"],len(f))+f+b"\xff"+struct.pack("<I",len(r))+r
-    require(data.count(marker)==1,f"Layout: missing or ambiguous {ref}")
+    markers=[m for m in native_layout_markers(ref,package) if m in data]
+    require(sum(data.count(m) for m in markers)==1,f"Layout: missing or ambiguous {ref}")
+    marker=markers[0]
     a=data.index(marker)+len(marker)
     q=data.index(b"PART VALUE\0",a)+11
     require(q-a < 4096, f"Layout: unsupported component text record {ref}")
@@ -1884,15 +2196,14 @@ def routed_timing(sdf, switches=None, bom=None, velocity=150., slow=140., fast=1
     # Reconcile every placed logical pin to the layout net using CDB pad
     # identities rather than relying on autogenerated net numbers.
     refs=sdf.native_info["ref_packages"]
-    def pad_id(pin):
+    def pad_ids(pin):
         if pin.ref not in entities or pin.ref not in refs:
-            return None
+            return ()
         pad=dict(entities[pin.ref]["pins"]).get(pin.pin)
-        return (refs[pin.ref],pad) if pad else None
+        return tuple((refs[pin.ref],name) for name in native_pad_names(pad))
     logical_to_layout={}; layout_to_logical={}; omissions=[]
     for n,pins in sdf.nets.items():
-        ids={pad_id(p) for p in pins if p.ref in refs and refs[p.ref] in placed and p.pin}
-        ids.discard(None)
+        ids={k for p in pins if p.ref in refs and refs[p.ref] in placed and p.pin for k in pad_ids(p)}
         sources=set()
         for key in ids:
             if key not in padmap:
@@ -1938,18 +2249,18 @@ def routed_timing(sdf, switches=None, bom=None, velocity=150., slow=140., fast=1
         # Its internal length/delay is unknown; only the PCB length is counted.
         for ref,positions in settings.items():
             for i in positions:
-                a,b=pad_id(Pin(ref,"PS",f"COM{i}")),pad_id(Pin(ref,"PS",f"NO{i}"))
-                if a in ends and b in ends:
-                    for x in ends[a]:
-                        for y in ends[b]:
-                            route_add(graph,x,y,contacts=1)
+                for a in pad_ids(Pin(ref,"PS",f"COM{i}")):
+                    for b in pad_ids(Pin(ref,"PS",f"NO{i}")):
+                        if a in ends and b in ends:
+                            for x in ends[a]:
+                                for y in ends[b]:
+                                    route_add(graph,x,y,contacts=1)
         # Deduplicate physical pins and never invent sources for passive nets.
         actual={}
         for p in pins:
             if p.ref not in refs or refs[p.ref] not in placed or not p.pin:
                 continue
-            k=pad_id(p)
-            if k is not None:
+            for k in pad_ids(p):
                 actual[k]=p
         logical_roles={k:role(sdf.parts[p.ref],p.pin) for k,p in actual.items() if p.kind=="IP"}
         critical=bool(any(ROUTE_CONTROL.search(a) for a in aliases[name]) or
