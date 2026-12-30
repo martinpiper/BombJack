@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MegaWang SDF checker, v2.5. Python 3.10+, standard library only.
+"""MegaWang SDF checker, v2.6. Python 3.10+, standard library only.
 
 Audit a LOGICAL export or native Proteus project, with optional routed BOM:
   python sdfcheck.py audit APU.pdsprj
@@ -32,11 +32,15 @@ stock codes from component properties, and placed package references from
 validated ROOT.LYT package ID/footprint/reference records. Debug/virtual
 groups are excluded by default. With one named non-debug board group,
 the group is inferred (or from a unique group among placed packages)
-and unexpected placed components are flagged;
+and unexpected placed components are flagged; explicitly PCB-excluded
+schematic packages are not intended hardware.
 --board-group can override (use '*' to include all non-debug groups). Intended but not yet placed packages remain part of the audit.
 Hierarchy support: one level of translated instances of a repeated
 template per parent sheet; resolves CDB source identities, compiled
-references, and exact translated child-port coordinates. Unknown or
+references, exact translated child-port coordinates, and shared root/child
+physical multi-unit packages. Unused child ports are listed without joining
+other signals. Embedded CDB memory images are skipped by length. Bus taps
+keep scalar wires electrically separate from the bus bundle. Unknown or
 ambiguous hierarchy layouts, including nesting, are rejected.
 Unsupported format, ambiguous directions or unmatched component records
 fail closed: fall back to the original SDF reader. Native bus expansions
@@ -79,7 +83,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "2.5"
+VERSION = "2.6"
 # Profiles use low/high current magnitudes. Pattern matches logical pin spelling.
 # Source references: TI SN74LS00/04/08/10/11/20/32/74A/85/138/139A/153/157/
 # 161A/164/244/251/273/283/373/682, recommended operating and electrical tables.
@@ -157,7 +161,7 @@ def part_base(ref):
 
 
 def unnamed(name):
-    return bool(re.fullmatch(r"#\d+", name))
+    return bool(re.fullmatch(r"#-?\d+(?:-\d+)?", name))
 
 
 def is_nc(name):
@@ -252,8 +256,18 @@ def read_sdf(path):
             raise ValueError(f"{path}: invalid net header {rows[i]!r}")
         name, n = f[0], int(f[1])
         i += 1
-        if name in nets or i+n > len(rows):
-            raise ValueError(f"{path}: duplicate or truncated net {name}")
+        if i+n > len(rows):
+            raise ValueError(f"{path}: truncated net {name}")
+        if name in nets:
+            # Proteus physical exports may repeat #-0001 for individual
+            # unconnected virtual connector pins. Keep each singleton
+            # separate; never accept duplicate named/multi-pin nets.
+            if name=="#-0001" and n==1 and len(nets[name])==1:
+                seq=2
+                while f"{name}-{seq}" in nets:seq+=1
+                name=f"{name}-{seq}"
+            else:
+                raise ValueError(f"{path}: duplicate net {name}")
         pins = []
         for line in rows[i:i+n]:
             p = split_fields(line)
@@ -359,12 +373,20 @@ def parse_native_cdb(data):
     count = r.u32()
     require(0 < count < 100000, "Invalid entity count")
     for _ in range(count):
+        offset=r.pos
         h = r.ints(4)
+        require(h[1] in sheet_by_id and 0<h[0]<0xffffffff,
+                f"Invalid CDB entity header at 0x{offset:x}")
         ref = r.string()
         n = r.u32()
-        require(n < 10000, f"Invalid pin count for {ref}")
+        require(n < 10000, f"Invalid pin count for {ref[:80]!r} at 0x{offset:x}")
         pinmap = [tuple((r.string(), r.string())) for _ in range(n)]
-        tail = r.ints(3)
+        # The first tail field is the size of an optional embedded
+        # simulation initialisation payload (e.g. SRAM image).
+        # Skip exactly that many bytes before reading package ID/flags.
+        size=r.u32()
+        r.take(size)
+        tail = [size]+r.ints(2)
         require(h[1] in sheet_by_id,"Entity on unknown compiled sheet")
         instance=sheet_by_id[h[1]]["root"]["name"]
         prefix="" if instance=="ROOT" else instance+"_"
@@ -391,14 +413,35 @@ def parse_native_cdb(data):
         raw = r.take(n-4).decode("cp1252")
         props = dict(re.findall(r"\{([^=\n{}]+)=([^}]*)\}", raw))
         instances=package_instances.get(h[0],{"ROOT"})
-        require(len(instances)==1,f"Package {ref} spans hierarchy instances")
-        instance=next(iter(instances))
+        if len(instances)>1:
+            # Proteus permits gates of one physical multi-unit package
+            # to be used in both ROOT and a child sheet. A ROOT unit
+            # makes the physical part unqualified (logical units keep
+            # their own scoped names). Validate pad ownership.
+            units=[e for e in entities.values() if e["package_id"]==h[0]]
+            pads=[pad for e in units for pin,pad in e["pins"] if pad and pin not in ("VCC","VDD","GND")]
+            require("ROOT" in instances and all(e["ref"].startswith(ref+":") for e in units)
+                    and len(pads)==len(set(pads)),f"Ambiguous shared package {ref}")
+            instance="ROOT"
+        else:
+            instance=next(iter(instances))
         key=ref if instance=="ROOT" else instance+"_"+ref
         require(key not in packages, f"Duplicate package {key}")
         packages[key] = {"id": h[0], "layout_ref":ref, "instance":instance, "model": model, "value": value,
                          "footprint": footprint, "properties": props}
     require(r.take(4) == b"\0"*4 and r.pos == len(data),
             "Unexpected bytes after package table")
+    # Verified with BombJack logical/physical exports: this legacy
+    # interactive potentiometer has an empty CDB pad map despite a
+    # fitted package. Only recover the observed device/footprint pair,
+    # with exactly the known three numeric logical pins.
+    by_id={p["id"]:p for p in packages.values()}
+    for e in entities.values():
+        p=by_id.get(e["package_id"])
+        if (p and p["value"]=="3005P-1-101" and p["footprint"]=="PRE-MT0.75"
+                and set(e["pins"])=={("1",""),("2",""),("3","")}):
+            e["pins"]=[(pin,pin) for pin,_ in e["pins"]]
+            e["pad_mapping_source"]="verified legacy potentiometer mapping"
     return sheets, entities, packages
 
 
@@ -524,6 +567,7 @@ def parse_native_dsn(b, entities, sheet_spans=None, source_entities=None):
             origin = xy(q)
             transform = u32(q+8)
             eid = u32(q+12)
+            flags = u32(q+20)
             q += 25
             if source_entities is not None:
                 key=(sheet_at(p),eid)
@@ -544,7 +588,7 @@ def parse_native_dsn(b, entities, sheet_spans=None, source_entities=None):
             require(ref not in components, "Duplicate schematic reference")
             components[ref] = {"model": model, "value": fields["COMPONENT VALUE"],
                                "properties": props, "origin": origin,
-                               "transform": transform, "id": eid,
+                               "transform": transform, "id": eid, "flags": flags,
                                "pin_wires": dict(zip((x[0] for x in pins), ptrs))}
         except recoverable as error:
             errors.append(f"{ref}: {error}")
@@ -580,8 +624,11 @@ def parse_native_dsn(b, entities, sheet_spans=None, source_entities=None):
             continue
         junctions += 1
         for x in active: wire_holders[x]+=1
-        for x in active[1:]:
-            join(active[0], x)
+        # A bus tap can share a junction with a scalar wire, but the
+        # bundle is not an electrical short between its members.
+        for flag in (0,1):
+            same=[x for x in active if wires[x][0]==flag]
+            for x in same[1:]:join(same[0],x)
 
     # Proteus 9.02 probes/generators can carry TWO wire pointers after
     # their property text and a 16-bit flags field. Both may be nonzero.
@@ -647,6 +694,7 @@ def parse_native_dsn(b, entities, sheet_spans=None, source_entities=None):
     # Join equivalently named terminals/labels, after local wire joins.
     label_wires = {}
     for p, labels in raw_labels.items():
+        if wires[p][0]:continue
         for label in labels:
             if label in label_wires:
                 join(p, label_wires[label])
@@ -655,7 +703,7 @@ def parse_native_dsn(b, entities, sheet_spans=None, source_entities=None):
 
     group_labels = defaultdict(set)
     for p, labels in raw_labels.items():
-        group_labels[root(p)].update(labels)
+        if not wires[p][0]:group_labels[root(p)].update(labels)
     pin_groups = {}
     for ref, c in components.items():
         for pin, p in c["pin_wires"].items():
@@ -774,6 +822,7 @@ def parse_native_hierarchy(data,sheets,entities):
                 if label in global_power:join(v,global_power[label])
                 else:global_power[label]=v
     links=[]
+    unused_ports=[]
     for scope,d in decoded.items():
         # All observed child IDs are direct children of ROOT. Nested
         # hierarchies are deliberately rejected rather than guessed.
@@ -781,7 +830,12 @@ def parse_native_hierarchy(data,sheets,entities):
             require(scope=="ROOT" and child in decoded,f"Unsupported nested/unmatched instance {scope}/{child}")
             require(any(directory[sh["header"][1]]["name"]==template for sh in instances[child]),
                     f"Subcircuit {child} references unexpected template {template}")
-            require((child,label) in bylabel,f"Subcircuit {child}: unmatched port {label}")
+            if (child,label) not in bylabel:
+                # The parent may expose an input which the child does
+                # not use. No child wire exists to connect; record this
+                # explicitly rather than joining an arbitrary net.
+                unused_ports.append((scope,child,label))
+                continue
             join(node(scope,g),bylabel[child,label])
             links.append((scope,child,label))
     require(set(decoded)-{"ROOT"}=={x[1] for x in links},"Missing subcircuit instance port links")
@@ -822,7 +876,7 @@ def parse_native_hierarchy(data,sheets,entities):
                 junction_count=sum(d["junction_count"] for d in decoded.values()),
                 instrument_links=sum(d["instrument_links"] for d in decoded.values()),
                 unattached_terminals=[f"{scope}:{v}" for scope,d in decoded.items() for v in d["unattached_terminals"]],
-                wire_holder_counts=dict(holders),hierarchy_instances=sorted(decoded),hierarchy_port_links=links)
+                wire_holder_counts=dict(holders),hierarchy_instances=sorted(decoded),hierarchy_port_links=links, unused_hierarchy_ports=unused_ports)
 
 
 # Codes verified against the APU logical SDF for all matching model pins.
@@ -920,7 +974,8 @@ def native_placements(data, packages):
 def native_select_packages(packages, placed, board_group=None):
     nondebug = {r for r,p in packages.items()
                 if p["footprint"].upper() not in ("","NULL")
-                and p["properties"].get("GROUP","").upper() != "DEBUG"}
+                and p["properties"].get("GROUP","").upper() != "DEBUG"
+                and not p.get("excluded_from_pcb",False)}
     groups = {packages[r]["properties"].get("GROUP","") for r in nondebug} - {""}
     inferred = False
     placed_groups={packages[r]["properties"].get("GROUP","") for r in placed & nondebug}-{""}
@@ -990,9 +1045,24 @@ def read_project(path, board_group=None, mode="logical"):
             f"Missing: {sorted(expected-set(d['components']))[:12]}")
     pkg_by_id = {p["id"]:r for r,p in packages.items()}
     require(len(pkg_by_id)==len(packages), "Ambiguous CDB package IDs")
+    # DSN component flag 0x10 is "Exclude from PCB Layout". Every
+    # unit of a multi-unit package must be excluded before marking it
+    # excluded at package level (unused units can be excluded alone).
+    unit_exclusions=defaultdict(list)
+    for ref,c in d["components"].items():
+        if entities[ref]["package_id"]:
+            unit_exclusions[pkg_by_id[entities[ref]["package_id"]]].append(bool(c["flags"]&0x10))
+    for ref,flags in unit_exclusions.items():
+        packages[ref]["excluded_from_pcb"]=all(flags)
     intended, board_group, inferred = native_select_packages(packages,placed,board_group)
     hardware = intended | placed
     info = dict(release=902,filever=917,cdb_entities=len(entities),component_records=len(d["components"]),
+                embedded_initialisation_bytes=sum(e["tail"][0] for e in entities.values()),
+                excluded_from_pcb=sorted(r for r,p in packages.items() if p.get("excluded_from_pcb")),
+                recovered_pad_maps=sorted(ref for ref,e in entities.items() if e.get("pad_mapping_source")),
+                board_groups={g:dict(intended=sum(r in intended for r in packages if packages[r]["properties"].get("GROUP","")==g),
+                                     placed=sum(r in placed for r in packages if packages[r]["properties"].get("GROUP","")==g))
+                              for g in sorted({p["properties"].get("GROUP","") for p in packages.values()}-{""})},
                 package_records=len(packages),wire_records=d["wire_count"],junctions=d["junction_count"],
                 probe_links=d["instrument_links"],board_group=board_group,board_group_inferred=inferred,
                 layout_available=layout_available,placed_packages=sorted(placed),
@@ -1055,6 +1125,9 @@ def read_project(path, board_group=None, mode="logical"):
         notes.append("Native hierarchy expanded using exact translated subcircuit port coordinates.")
         info["hierarchy_instances"]=d["hierarchy_instances"]
         info["hierarchy_port_links"]=d["hierarchy_port_links"]
+        info["unused_hierarchy_ports"]=d["unused_hierarchy_ports"]
+        if d["unused_hierarchy_ports"]:
+            notes.append("Parent ports with no matching child wire: "+", ".join(child+":"+label for _,child,label in d["unused_hierarchy_ports"]))
     # Logical pin to native connected group; the CDB records supply pad
     # mapping for a physical view. Do not treat bus symbols as scalar pins.
     groups = defaultdict(list)
@@ -1671,6 +1744,8 @@ def print_audit(r, all_loads=False):
     if r.get("native",{}).get("hierarchy_instances"):
         print(f"Hierarchy: {', '.join(r['native']['hierarchy_instances'])}; "
               f"{len(r['native']['hierarchy_port_links'])} parent-to-child port links.")
+    if len(r.get("native",{}).get("board_groups",{}))>1:
+        print("Board groups (placed/intended): "+", ".join(f"{g}={v['placed']}/{v['intended']}" for g,v in r["native"]["board_groups"].items()))
     if r.get("placement"):
         pl=r["placement"]
         print(f"PCB: {pl['placed_package_count']} placed / {pl['intended_package_count']} intended packages; "
@@ -1814,6 +1889,67 @@ def selftest():
                 native_unpacked_ref(dict(entity,pins=[("1","1"),("2","2")]),button,"ROOT")
             with self.assertRaises(FormatError):
                 native_unpacked_ref(entity,dict(button,properties={}),"ROOT")
+        def test_native_cdb_payload_and_shared_package(self):
+            def ints(*values):return struct.pack("<"+"I"*len(values),*values)
+            def string(value):
+                raw=value.encode("ascii")
+                return struct.pack("<H",len(raw))+raw
+            def root(i,name):return ints(i,0)+string(name)+b"\0"+ints(0,0)
+            def sheet(i,instance):return ints(i,i,instance)+string("S")+ints(10,0)
+            def entity(i,sh,ref,pin,pad,payload=b""):
+                return (ints(i,sh,0,i)+string(ref)+ints(1)+string(pin)+string(pad)
+                        +ints(len(payload))+payload+ints(7,0))
+            def package():
+                return (ints(7,1,0,0,0)+b"".join(map(string,("U1","7408","7408","DIL14")))
+                        +ints(4))
+            prefix=(ints(9,2)+root(1,"ROOT")+root(2,"SUB1")+ints(1,2)
+                    +sheet(1,1)+sheet(2,2)+ints(2))
+            suffix=bytes.fromhex("010000000100000000000001000000")+ints(1)+package()+ints(0)
+            image=bytes([255])*256+b"\0\xff"
+            first=entity(1,1,"U1:A","A","1",image)
+            data=prefix+first+entity(3,2,"U1:B","A","4")+suffix
+            _,entities,packages=parse_native_cdb(data)
+            self.assertEqual(set(entities),{"U1:A","SUB1_U1:B"})
+            self.assertEqual(entities["U1:A"]["tail"],[len(image),7,0])
+            self.assertEqual(entities["SUB1_U1:B"]["id"],3)
+            self.assertEqual(set(packages),{"U1"})
+            with self.assertRaises(FormatError):
+                parse_native_cdb(prefix+first+entity(3,2,"U1:B","A","1")+suffix)
+            with self.assertRaises(FormatError):
+                parse_native_cdb(data[:-5])
+        def test_native_scalar_bus_taps(self):
+            def wire(flag,points,label=""):
+                size=33 if flag else 29
+                raw=(bytes([flag])+struct.pack("<I",size)+bytes(size-9)+b"WIRE\0")
+                style=b"Default Font\0WIRE LABEL\0"+bytes(4)
+                if label:
+                    label=label.encode("ascii")
+                    raw+=struct.pack("<H",1)+b"\xff"+struct.pack("<I",len(label))+label+bytes(14)+struct.pack("<I",len(style)+4)+style
+                else:raw+=bytes(2)
+                return raw+struct.pack("<H",len(points))+b"".join(struct.pack("<ii",*p) for p in points)
+            data=bytes(8)
+            a=len(data);data+=wire(0,[(0,0),(10,0)],"BIT0")
+            b=len(data);data+=wire(1,[(10,0),(20,0)],"BIT[0..1]")
+            c=len(data);data+=wire(0,[(20,0),(30,0)],"BIT1")
+            def junction(x,ptr1,ptr2):
+                return b"\x01"+struct.pack("<ii4I",x,0,ptr1,ptr2,0,0)
+            data+=junction(10,a,b)+junction(20,b,c)
+            result=parse_native_dsn(data,{})
+            self.assertEqual(result["wire_count"],3)
+            self.assertEqual(result["junction_count"],2)
+            self.assertEqual(set(tuple(x) for x in result["labels"].values()),{("BIT0",),("BIT1",)})
+        def test_duplicate_anonymous_physical_net(self):
+            with tempfile.TemporaryDirectory() as td:
+                f=Path(td)/"anonymous.SDF"
+                head=("ISIS SCHEMATIC DESCRIPTION FORMAT 8.0\n*PARTLIST,1\n"
+                      "X,TEST,TEST,PACKAGE=NULL\n*NETLIST,2\n")
+                f.write_text(head+"#-0001,1\nX,PS,1\n#-0001,1\nX,PS,2\n")
+                netlist=read_sdf(f)
+                self.assertEqual(len(netlist.nets),2)
+                self.assertTrue(all(unnamed(n) for n in netlist.nets))
+                self.assertEqual({p.pin for pins in netlist.nets.values() for p in pins},{"1","2"})
+                f.write_text(head+"DATA,1\nX,PS,1\nDATA,1\nX,PS,2\n")
+                with self.assertRaises(ValueError):read_sdf(f)
         def test_native_device_optional_guid(self):
             name=b"TEST"
             glyph=bytes([1])+bytes(15)+b"$PINDEFAULT\0A\0"+"1".encode()+b"\0"
