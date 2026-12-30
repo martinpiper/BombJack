@@ -1231,7 +1231,7 @@
 	python3 "C:\work\BombJack\SDFCheck\sdfcheck.py" compare "C:\work\BombJack\V14.0\APU - Routed.pdsprj" "C:\work\BombJack\V14.2\APU V14.2 Routed.pdsprj"
 	python3 "C:\work\BombJack\SDFCheck\sdfcheck.py" timing "C:\work\BombJack\V14.2\APU V14.2 Routed.pdsprj"
 
-
+	cls && python3 "C:\work\BombJack\SDFCheck\sdfcheck.py" timing "C:\work\BombJack\V13.3\Audio3 routed.pdsprj" --sort skew --all-paths
 
 
 * APU and other models: There does need to be some ns timing variation for the debug memory bus driver.

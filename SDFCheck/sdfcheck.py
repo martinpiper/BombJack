@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MegaWang SDF checker, v2.7. Python 3.10+, standard library only.
+"""MegaWang SDF checker, v2.8. Python 3.10+, standard library only.
 
 Audit a LOGICAL export or native Proteus project, with optional routed BOM:
   python sdfcheck.py audit APU.pdsprj
@@ -12,6 +12,8 @@ Audit a LOGICAL export or native Proteus project, with optional routed BOM:
 Routed timing (experimental native layout parser):
   python sdfcheck.py timing "APU V14.2 Routed.pdsprj"
   python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --all-paths
+  python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --sort skew --all-paths
+  python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --sort max --ascending
   python sdfcheck.py timing "APU V14.2 Routed.pdsprj" --json > timing.json
   python sdfcheck.py timing new.pdsprj --compare old.pdsprj
 
@@ -84,7 +86,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "2.7"
+VERSION = "2.8"
 # Profiles use low/high current magnitudes. Pattern matches logical pin spelling.
 # Source references: TI SN74LS00/04/08/10/11/20/32/74A/85/138/139A/153/157/
 # 161A/164/244/251/273/283/373/682, recommended operating and electrical tables.
@@ -2115,6 +2117,26 @@ def selftest():
                 layout_package_pads(prefix+base+pad(mask,(1100,200),b"SIGNAL"),"J3",package,definition)
             with self.assertRaises(FormatError):
                 layout_package_pads(prefix+base+pad(mask,(1100,200)),"J3",package,[("1",(0,0)),("2",(1000,0))])
+        def test_timing_sort(self):
+            # Net A has independent drivers; B falls between them.
+            # No-source and no-measurement rows must sort last.
+            a=dict(net="A",drivers=[dict(source="U1.1",min_delay_ns=1.,max_delay_ns=4.,skew_ns=3.,slow_skew_ns=3.5),
+                                   dict(source="U2.1",min_delay_ns=2.,max_delay_ns=2.1,skew_ns=.1,slow_skew_ns=.2)])
+            b=dict(net="B",drivers=[dict(source="U3.1",min_delay_ns=3.,max_delay_ns=3.5,skew_ns=.5,slow_skew_ns=.6)])
+            c=dict(net="C",drivers=[dict(source="U4.1")])
+            d=dict(net="D",drivers=[])
+            rows=[a,b,c,d]
+            def order(metric=None,ascending=False):
+                return [(r["net"],e["source"] if e else "") for r,e in timing_driver_rows(rows,metric,ascending)]
+            self.assertEqual(order(),[("A","U1.1"),("A","U2.1"),("B","U3.1"),("C","U4.1"),("D","")])
+            self.assertEqual(order("max"),[("A","U1.1"),("B","U3.1"),("A","U2.1"),("C","U4.1"),("D","")])
+            self.assertEqual(order("min")[:3],[("B","U3.1"),("A","U2.1"),("A","U1.1")])
+            self.assertEqual(order("skew",True)[:3],[("A","U2.1"),("B","U3.1"),("A","U1.1")])
+            self.assertEqual(order("slow-skew")[:3],[("A","U1.1"),("B","U3.1"),("A","U2.1")])
+            self.assertEqual(order("max",True)[-2:],[("C","U4.1"),("D","")])
+            sorted_report=sort_timing_json({"nets":rows},"min")
+            self.assertEqual([r["net"] for r in sorted_report["nets"]],["B","A","C","D"])
+            self.assertEqual([e["source"] for e in a["drivers"]],["U2.1","U1.1"])
         def test_routed_net_labels(self):
             self.assertEqual(routed_net_labels("#00448",{"#00455"}),
                              dict(net="#00455",internal_net="#00448",layout_nets=["#00455"]))
@@ -2675,7 +2697,40 @@ def routed_timing(sdf, switches=None, bom=None, velocity=150., slow=140., fast=1
                 nets=rows,parallel_paths=comparisons)
 
 
-def print_routed_timing(r,all_paths=False):
+TIMING_SORT_FIELDS = {"min": "min_delay_ns", "max": "max_delay_ns",
+                      "skew": "skew_ns", "slow-skew": "slow_skew_ns"}
+
+
+def timing_metric_key(value, ascending):
+    """Missing timing values sort last in either direction."""
+    return (value is None, 0 if value is None else value if ascending else -value)
+
+
+def timing_driver_rows(rows, sort_by=None, ascending=False):
+    """Flatten for a genuinely sorted text table, not one row per net."""
+    entries=[(row,e) for row in rows for e in (row["drivers"] or [None])]
+    if sort_by:
+        field=TIMING_SORT_FIELDS[sort_by]
+        entries.sort(key=lambda pair:(*timing_metric_key((pair[1] or {}).get(field),ascending),
+                                      pair[0]["net"],(pair[1] or {}).get("source","")))
+    return entries
+
+
+def sort_timing_json(r, sort_by, ascending=False):
+    """Retain the existing grouped JSON schema; sort groups by their
+    first (best-ranked) driver, and the drivers within each group."""
+    if not sort_by:return r
+    field=TIMING_SORT_FIELDS[sort_by]
+    for row in r["nets"]:
+        row["drivers"].sort(key=lambda e:(*timing_metric_key(e.get(field),ascending),e["source"]))
+    r["nets"].sort(key=lambda row:(*timing_metric_key(
+        row["drivers"][0].get(field) if row["drivers"] else None,ascending),row["net"]))
+    r["sort"]=dict(by=sort_by,field=field,ascending=ascending,
+                   grouping="net ordered by first ranked driver; drivers sorted within net; missing values last")
+    return r
+
+
+def print_routed_timing(r,all_paths=False,sort_by=None,ascending=False):
     a,c=r["assumptions"],r["coverage"]
     print(f"\nROUTED TIMING (estimated copper flight time): {r['project']}")
     print(f"  {a['clock_mhz']:g} MHz, period {a['period_ns']:.3f} ns; velocity {a['velocity_mm_ns']:g} mm/ns "
@@ -2689,27 +2744,35 @@ def print_routed_timing(r,all_paths=False):
     print("  Source levels:",", ".join(f"{k}={v}" for k,v in sorted(c["levels"].items())))
     print("\n  Critical nets and skew/edge reviews (ns; nearest/farthest from same source):")
     print("  PCB NET uses Proteus layout names; + denotes switch-connected copper nets.")
+    if sort_by:
+        print(f"  Sort: {sort_by} ({'ascending' if ascending else 'descending'}); missing timing last.")
     print("  PCB NET                 SOURCE          PATHS    MIN     MAX    SKEW   LEVEL")
-    for row in r["nets"]:
-        for e in row["drivers"]:
+    # Repeat topology warnings once per net even when different drivers
+    # are spread through a globally sorted table.
+    entries=timing_driver_rows(r["nets"],sort_by,ascending)
+    remaining={id(row):max(1,len(row["drivers"])) for row in r["nets"]}
+    for row,e in entries:
+        if e is not None:
             show=all_paths or row["critical"] or e["level"] in ("warning","review","incomplete") or e.get("edge_screen")
-            if not show:continue
-            if "skew_ns" in e:
-                print(f"  {row['net']:23s} {e['source']:15s} {len(e['paths']):5d} "
-                      f"{e['min_delay_ns']:7.3f} {e['max_delay_ns']:7.3f} {e['skew_ns']:7.3f}  "
-                      f"{e['level']}{' conditional' if e['conditional'] else ''}{' edge-review' if e.get('edge_screen') else ''}")
-                print(f"    nearest {e['nearest']}; farthest {e['furthest']}; slow-velocity skew {e['slow_skew_ns']:.3f} ns")
-            else:
-                print(f"  {row['net']:23s} {e['source']:15s} {0:5d}     n/a     n/a     n/a  {e['level']}")
-            if e["unreachable"]:print("    Unreachable receivers:",", ".join(e["unreachable"]))
-            if all_paths:
-                for p in e["paths"]:
-                    print(f"    {p['receiver']:15s} {p['length_mm']:9.3f} mm {p['delay_ns']:7.3f} ns "
-                          f"[{p['fast_ns']:.3f}..{p['slow_ns']:.3f}]  {p['layer_transitions']} layer transitions")
-        if row["topology_unreachable"]:
-            print(f"    {row['net']}: incomplete placed topology: {', '.join(row['topology_unreachable'])}")
-        if not row["drivers"]:
-            print(f"  {row['net']:23s} no identified source")
+            if show:
+                if "skew_ns" in e:
+                    print(f"  {row['net']:23s} {e['source']:15s} {len(e['paths']):5d} "
+                          f"{e['min_delay_ns']:7.3f} {e['max_delay_ns']:7.3f} {e['skew_ns']:7.3f}  "
+                          f"{e['level']}{' conditional' if e['conditional'] else ''}{' edge-review' if e.get('edge_screen') else ''}")
+                    print(f"    nearest {e['nearest']}; farthest {e['furthest']}; slow-velocity skew {e['slow_skew_ns']:.3f} ns")
+                else:
+                    print(f"  {row['net']:23s} {e['source']:15s} {0:5d}     n/a     n/a     n/a  {e['level']}")
+                if e["unreachable"]:print("    Unreachable receivers:",", ".join(e["unreachable"]))
+                if all_paths:
+                    for p in e["paths"]:
+                        print(f"    {p['receiver']:15s} {p['length_mm']:9.3f} mm {p['delay_ns']:7.3f} ns "
+                              f"[{p['fast_ns']:.3f}..{p['slow_ns']:.3f}]  {p['layer_transitions']} layer transitions")
+        remaining[id(row)]-=1
+        if remaining[id(row)]==0:
+            if row["topology_unreachable"]:
+                print(f"    {row['net']}: incomplete placed topology: {', '.join(row['topology_unreachable'])}")
+            if not row["drivers"]:
+                print(f"  {row['net']:23s} no identified source")
     print("\n  Open-ended centreline branch candidates (>=0.5 mm; excludes loaded branches):")
     branch_count=0
     for row in r["nets"]:
@@ -2797,6 +2860,9 @@ def main(argv=None):
     p.add_argument("--warning-skew-ns",type=float,default=2.)
     p.add_argument("--edge-ns",type=float,help="Optional fastest rise/fall time for one-way delay >= half-edge screen")
     p.add_argument("--all-paths",action="store_true",help="Display all paths rather than critical/review summary")
+    p.add_argument("--sort","--sort-by",choices=tuple(TIMING_SORT_FIELDS),
+                   help="Sort driver rows by timing metric (largest first); JSON retains grouped nets")
+    p.add_argument("--ascending",action="store_true",help="Sort smallest first (requires --sort)")
     p.add_argument("--json",action="store_true",help="Complete machine-readable path report")
     p.add_argument("--fail-on",choices=("warning","review","incomplete","none"),default="none")
     p=sub.add_parser("compare",help="Compare projects and/or matching SDF exports")
@@ -2822,6 +2888,8 @@ def main(argv=None):
                 return result
             return validate_native_fixture(args.project,args.logical_sdf,args.physical_sdf,args.bom,args.board_group)
         if args.command=="timing":
+            if args.ascending and not args.sort:
+                raise ValueError("--ascending requires --sort")
             sdf=read_input(args.project,args.board_group)
             r=routed_timing(sdf,dict(map(parse_switch,args.switch)),read_bom(args.bom) if args.bom else None,
                             args.velocity,args.slow_velocity,args.fast_velocity,args.via_delay_ns,
@@ -2832,9 +2900,9 @@ def main(argv=None):
                                    args.velocity,args.slow_velocity,args.fast_velocity,args.via_delay_ns,
                                    args.clock_mhz,args.review_skew_ns,args.warning_skew_ns,args.edge_ns,args.external_header)
                 r["revision_comparison"]=compare_routed_timing(prev,r)
-            if args.json:print(json.dumps(r,indent=2))
+            if args.json:print(json.dumps(sort_timing_json(r,args.sort,args.ascending),indent=2))
             else:
-                print_routed_timing(r,args.all_paths)
+                print_routed_timing(r,args.all_paths,args.sort,args.ascending)
                 if args.compare:print_routed_comparison(r["revision_comparison"],args.all_paths)
             c=r["coverage"]; levels=c["levels"]
             return int((args.fail_on in ("warning","review") and levels.get("warning",0)>0) or
