@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MegaWang SDF checker, v2.6. Python 3.10+, standard library only.
+"""MegaWang SDF checker, v2.7. Python 3.10+, standard library only.
 
 Audit a LOGICAL export or native Proteus project, with optional routed BOM:
   python sdfcheck.py audit APU.pdsprj
@@ -49,7 +49,8 @@ comparisons report coverage omissions explicitly.
 
 The audit is a static, DC worst-case check and structural timing review, NOT a
 simulation or a timing sign-off. Physical exports are supported for revision
-comparison, not pin-function audit. Net numbers (#nnnnn) are not identities.
+comparison, not pin-function audit. Net numbers (#nnnnn) are not identities. Native schematic-generated
+IDs are internal; routed timing reports exact PCB layout net names.
 No actual bus contention proof, analogue loading, metastability probability,
 timing closure, or logic-family compatibility check. Optional routed timing is
 a geometric shortest-path estimate, not a static timing sign-off.
@@ -83,7 +84,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "2.6"
+VERSION = "2.7"
 # Profiles use low/high current magnitudes. Pattern matches logical pin spelling.
 # Source references: TI SN74LS00/04/08/10/11/20/32/74A/85/138/139A/153/157/
 # 161A/164/244/251/273/283/373/682, recommended operating and electrical tables.
@@ -2114,6 +2115,12 @@ def selftest():
                 layout_package_pads(prefix+base+pad(mask,(1100,200),b"SIGNAL"),"J3",package,definition)
             with self.assertRaises(FormatError):
                 layout_package_pads(prefix+base+pad(mask,(1100,200)),"J3",package,[("1",(0,0)),("2",(1000,0))])
+        def test_routed_net_labels(self):
+            self.assertEqual(routed_net_labels("#00448",{"#00455"}),
+                             dict(net="#00455",internal_net="#00448",layout_nets=["#00455"]))
+            self.assertEqual(routed_net_labels("#00418",{"#00448"})["net"],"#00448")
+            self.assertEqual(routed_net_labels("REGSEL",{"REGSEL","_CS"})["net"],"REGSEL + _CS")
+            with self.assertRaises(FormatError):routed_net_labels("#00001",set())
         def test_routed_revision_diff(self):
             def r(mm):
                 return dict(project=str(mm),nets=[dict(drivers=[dict(paths=[dict(source="A.1",receiver="B.2",
@@ -2457,6 +2464,13 @@ def route_distances(graph,source,velocity,via_delay):
     return best
 
 
+def routed_net_labels(internal_net, layout_nets):
+    """Display verified PCB names, never the independently generated DSN ID."""
+    names=sorted(set(layout_nets))
+    require(bool(names),"No verified layout net names")
+    return dict(net=" + ".join(names),internal_net=internal_net,layout_nets=names)
+
+
 def routed_timing(sdf, switches=None, bom=None, velocity=150., slow=140., fast=172.,
                   via_delay=0., clock_mhz=12., review_skew=1., warning_skew=2.,
                   edge_ns=None, headers=None):
@@ -2527,6 +2541,11 @@ def routed_timing(sdf, switches=None, bom=None, velocity=150., slow=140., fast=1
         expected={raw_net[p.identity] for p in pins if p.identity in raw_net}
         ns={logical_to_layout[n] for n in expected if n in logical_to_layout}
         if not ns:continue
+        # The native schematic reader generates its own anonymous net
+        # numbers. They must NEVER be presented as Proteus net names.
+        # Use the pad-verified ROOT.LYT names, keeping the internal
+        # group identifier separately for diagnostic correlation.
+        net_labels=routed_net_labels(name,ns)
         # Ignore single physically unconnected NC pads (no matched layout net).
         graph=defaultdict(list); ends=defaultdict(list); total=0.; stubs=[]
         for n in sorted(ns):
@@ -2569,7 +2588,7 @@ def routed_timing(sdf, switches=None, bom=None, velocity=150., slow=140., fast=1
                 reach=route_distances(graph,start,velocity,via_delay)
                 connected={k for k in actual if len(ends.get(k,[]))==1 and ends[k][0] in reach}
         topology_missing=sorted(".".join(k) for k in actual if k not in connected)
-        row=dict(net=name,aliases=aliases[name],layout_nets=sorted(ns),critical=critical,
+        row=dict(**net_labels,aliases=aliases[name],critical=critical,
                  logical_receivers=len(receivers),placed_pins=len(actual),
                  total_copper_mm=round(total,4),vias=sum(len(viamap[n]) for n in ns),
                  open_stub_candidates=sorted(stubs,key=lambda p:-p["length_mm"]),
@@ -2588,7 +2607,8 @@ def routed_timing(sdf, switches=None, bom=None, velocity=150., slow=140., fast=1
                     entry["unreachable"].append(target);continue
                 t,length,v,c=dist[vv[0]]
                 path=dict(source=driver,receiver=target,logical_source=sp.label,logical_receiver=dp.label,
-                          net=name,length_mm=round(length,4),delay_ns=round(t,6),
+                          **net_labels,source_layout_net=ends[k][0][0],receiver_layout_net=vv[0][0],
+                          length_mm=round(length,4),delay_ns=round(t,6),
                           fast_ns=round(length/fast+v*via_delay,6),slow_ns=round(length/slow+v*via_delay,6),
                           layer_transitions=v,switch_contacts=c,receiver_role=logical_roles.get(dest,"bus/connector"),
                           source_part=sp.ref,receiver_part=dp.ref)
@@ -2646,6 +2666,7 @@ def routed_timing(sdf, switches=None, bom=None, velocity=150., slow=140., fast=1
                               incomplete_topology=sum(bool(r["topology_unreachable"]) for r in rows),
                               driver_receiver_paths=len(all_paths),levels=dict(levels)),
                 switch_settings=settings,notes=notes+[
+                   "NET is the pad-verified Proteus PCB net name, not the native parser's internally generated group ID. A + separates copper nets joined by configured switches. JSON internal_net and aliases retain internal schematic identifiers.",
                    "Copper centreline shortest paths only. Delays ignore device/gate propagation, setup/hold, capacitive load, reflection/return paths, and off-board wiring.",
                    "Layer IDs 0 (top), 15 (bottom) and observed inner layers; full-layer plated vias. Per layer transition delay is user-configured (default zero). Via stubs, planes/pours and unmodelled layers are not analysed. Layouts with no recognised via table are unsupported.",
                    "Closed DIP contacts join layout nets with zero estimated internal delay. External/header and three-state/bidirectional sources are candidates, not guaranteed active drivers.",
@@ -2667,7 +2688,8 @@ def print_routed_timing(r,all_paths=False):
           f"unmatched signal track nets: {len(c['unmatched_signal_track_nets'])}")
     print("  Source levels:",", ".join(f"{k}={v}" for k,v in sorted(c["levels"].items())))
     print("\n  Critical nets and skew/edge reviews (ns; nearest/farthest from same source):")
-    print("  NET                     SOURCE          PATHS    MIN     MAX    SKEW   LEVEL")
+    print("  PCB NET uses Proteus layout names; + denotes switch-connected copper nets.")
+    print("  PCB NET                 SOURCE          PATHS    MIN     MAX    SKEW   LEVEL")
     for row in r["nets"]:
         for e in row["drivers"]:
             show=all_paths or row["critical"] or e["level"] in ("warning","review","incomplete") or e.get("edge_screen")
