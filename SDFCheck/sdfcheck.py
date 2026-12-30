@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MegaWang SDF checker, v2.3. Python 3.10+, standard library only.
+"""MegaWang SDF checker, v2.4. Python 3.10+, standard library only.
 
 Audit a LOGICAL export or native Proteus project, with optional routed BOM:
   python sdfcheck.py audit APU.pdsprj
@@ -79,7 +79,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "2.3"
+VERSION = "2.4"
 # Profiles use low/high current magnitudes. Pattern matches logical pin spelling.
 # Source references: TI SN74LS00/04/08/10/11/20/32/74A/85/138/139A/153/157/
 # 161A/164/244/251/273/283/373/682, recommended operating and electrical tables.
@@ -446,7 +446,9 @@ def parse_native_dsn(b, entities, sheet_spans=None, source_entities=None):
         require(b[p] == 255, "Not a text record")
         n = u32(p+1)
         require(n <= 8000, "Unreasonable text length")
-        value = b[p+5:p+5+n].decode("cp1252")
+        raw=b[p+5:p+5+n]
+        require(len(raw)==n and b"\0" not in raw,"Invalid text payload")
+        value=raw.decode("cp1252")
         q = p+5+n+14
         size = u32(q)
         require(20 <= size <= 512, "Unknown style size")
@@ -812,6 +814,19 @@ NATIVE_BUS = re.compile(r".*\[\d+\.\.\d+\]$")
 NATIVE_BOUNDARIES = {"EXPANSIONBUSH1", "EXPANSIONBUSP1", "VIDEOP1"}
 
 
+def native_header_guid_size(data,q):
+    """Both device and footprint names can be followed by a 12-byte
+    header containing a length-prefixed UUID in braces and a NUL."""
+    if q+13>len(data):
+        return None
+    n=struct.unpack_from("<H",data,q+10)[0]
+    if n not in (0,38) or data[q+12+n:q+13+n]!=b"\0":
+        return None
+    if n and not re.fullmatch(rb"\{[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}",data[q+12:q+12+n]):
+        return None
+    return n
+
+
 def native_pin_kinds(data, components):
     """Read each used device's own length-delimited library record.
     A pin glyph contains a 16-byte prefix, whose first byte is its
@@ -827,8 +842,13 @@ def native_pin_kinds(data, components):
         marker = struct.pack("<H", len(name)) + name
         hits = list(re.finditer(re.escape(marker), library))
         require(len(hits) == 1, f"{model}: missing/ambiguous embedded device definition")
-        # Device-name record, 13-byte header, length including itself.
-        h = hits[0].end()+13
+        # Device-name record, 13-byte header plus optional GUID,
+        # followed by record length (including the length field).
+        q=hits[0].end()
+        extra=native_header_guid_size(library,q)
+        require(extra is not None,f"{model}: unsupported device GUID header")
+        h=q+13+extra
+        require(h+4<=limit,f"{model}: truncated device record header")
         size = struct.unpack_from("<I", library, h)[0]
         end = h+size
         require(20 <= size and end <= limit, f"{model}: unsupported device record size")
@@ -912,6 +932,16 @@ def native_pad_names(pad):
     return names
 
 
+def native_needs_source_mapping(sheets,entities):
+    # A single compiled root can still have renumbered source IDs
+    # (e.g. when sheets have been removed) or pin-bearing instruments
+    # without a package/ref. Resolve through the sheet directory then.
+    return len({sh["root"]["name"] for sh in sheets})>1 or any(
+        (e["pins"] or e["package_id"]) and
+        (e["id"]!=e["header"][3] or not e["package_id"])
+        for e in entities.values())
+
+
 def read_project(path, board_group=None, mode="logical"):
     path = Path(path)
     try:
@@ -924,7 +954,8 @@ def read_project(path, board_group=None, mode="logical"):
             sheets, entities, packages = parse_native_cdb(z.read("ROOT.CDB"))
             data = z.read("ROOT.DSN")
             hierarchical=len({sh["root"]["name"] for sh in sheets})>1
-            d = parse_native_hierarchy(data,sheets,entities) if hierarchical else parse_native_dsn(data,entities)
+            source_mapped=native_needs_source_mapping(sheets,entities)
+            d = parse_native_hierarchy(data,sheets,entities) if source_mapped else parse_native_dsn(data,entities)
             kinds = native_pin_kinds(data, d["components"])
             if "ROOT.LYT" in z.namelist():
                 placed = native_placements(z.read("ROOT.LYT"), packages)
@@ -936,7 +967,7 @@ def read_project(path, board_group=None, mode="logical"):
     require(not d["errors"], "Native schematic decode incomplete: " + "; ".join(d["errors"][:10]))
     require(set(d["wire_holder_counts"]) <= {"2"},
             f"Unsupported native wire-holder structure {d['wire_holder_counts']}; use SDF export")
-    expected={ref for ref,e in entities.items() if e["package_id"] or (hierarchical and e["pins"] and not e["ref"])}
+    expected={ref for ref,e in entities.items() if e["package_id"] or (source_mapped and e["pins"] and not e["ref"])}
     require(bool(d["components"]) and expected==set(d["components"]),
             "Native DSN/CDB component coverage incomplete; use SDF export. "
             f"Missing: {sorted(expected-set(d['components']))[:12]}")
@@ -967,7 +998,7 @@ def read_project(path, board_group=None, mode="logical"):
     ref_packages = {}
     for ref,c in d["components"].items():
         pkg = pkg_by_id.get(entities[ref]["package_id"])
-        if pkg is None and hierarchical and not entities[ref]["package_id"]:
+        if pkg is None and source_mapped and not entities[ref]["package_id"]:
             if mode=="logical":
                 props=dict(c["properties"],PACKAGE="NULL",NATIVE_HARDWARE="0",NATIVE_PLACED="0")
                 parts[ref]=Part(ref,c["model"],c["value"],props)
@@ -1001,8 +1032,10 @@ def read_project(path, board_group=None, mode="logical"):
                 m,value=c["model"],c["value"]
             parts[pkg] = Part(pkg,m,value,props)
     info["ref_packages"]=ref_packages
+    if source_mapped:
+        notes.append("Native schematic reconstructed using compiled-to-source sheet and entity identities.")
     if hierarchical:
-        notes.append("Native hierarchy expanded using compiled source identities and exact translated subcircuit port coordinates.")
+        notes.append("Native hierarchy expanded using exact translated subcircuit port coordinates.")
         info["hierarchy_instances"]=d["hierarchy_instances"]
         info["hierarchy_port_links"]=d["hierarchy_port_links"]
     # Logical pin to native connected group; the CDB records supply pad
@@ -1739,6 +1772,23 @@ def selftest():
                 self.assertTrue(diff["changed"])
                 self.assertEqual(len(diff["old_connections"]),1)
                 self.assertEqual(len(diff["new_connections"]),2)
+        def test_native_device_optional_guid(self):
+            name=b"TEST"
+            glyph=bytes([1])+bytes(15)+b"$PINDEFAULT\0A\0"+"1".encode()+b"\0"
+            def record(guid):
+                h=struct.pack("<H",len(name))+name+bytes(10)+struct.pack("<H",len(guid))+guid+b"\0"
+                return h+struct.pack("<I",4+len(glyph))+glyph+b"ISIS CIRCUIT FILE\x1a"
+            comp={"U1":{"model":"TEST","pin_wires":{"A":1}}}
+            self.assertEqual(native_pin_kinds(record(b""),comp),{("U1","A"):"IP"})
+            self.assertEqual(native_pin_kinds(record(b"{0142dd5a-7f8a-46cd-a2bd-6b24a3fc8290}"),comp),{("U1","A"):"IP"})
+            with self.assertRaises(FormatError):
+                native_pin_kinds(record(b"invalid"),comp)
+        def test_single_root_source_mapping(self):
+            sheets=[{"root":{"name":"ROOT"}}]
+            entry={"pins":[("A","1")],"package_id":1,"id":1,"header":[1,2,0,1]}
+            self.assertFalse(native_needs_source_mapping(sheets,{"U1":entry}))
+            self.assertTrue(native_needs_source_mapping(sheets,{"U1":dict(entry,header=[1,2,0,70])}))
+            self.assertTrue(native_needs_source_mapping(sheets,{"":dict(entry,package_id=0)}))
         def test_native_pin_flags_and_placement(self):
             # A deliberately tiny synthetic FORMAT 917 library record.
             model=b"TEST"
@@ -1988,13 +2038,8 @@ def layout_footprint(data, footprint):
     for m in re.finditer(re.escape(struct.pack("<H",len(f))+f),data):
         q=m.end()
         if q+25>len(data):continue
-        n=layout_u16(data,q+10)
-        # Library-origin packages can carry a length-prefixed GUID.
-        # The legacy user-defined footprints have length zero.
-        guid=data[q+12:q+12+n]
-        if n!=0 and not (n==38 and re.fullmatch(rb"\{[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}",guid)):
-            continue
-        if data[q+12+n:q+13+n]!=b"\0":continue
+        n=native_header_guid_size(data,q)
+        if n is None:continue
         if data[q+21+n:q+25+n]==b"\x01\x00\x95\x03":
             ends.append(q+n)
     require(len(ends) == 1, f"Layout: cannot uniquely locate {footprint} definition")
