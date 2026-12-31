@@ -1232,6 +1232,8 @@
 	python3 "C:\work\BombJack\SDFCheck\sdfcheck.py" timing "C:\work\BombJack\V14.2\APU V14.2 Routed.pdsprj"
 
 	cls && python3 "C:\work\BombJack\SDFCheck\sdfcheck.py" timing "C:\work\BombJack\V13.3\Audio3 routed.pdsprj" --sort skew --pin-type "U492.$RESET$=OP"  --pin-type "OSC2.OUT14=OP"
+	
+	python3 "C:\work\BombJack\SDFCheck\sdfcheck.py" audit c:\work\BombJack\Audio.pdsprj
 
 
 * APU and other models: There does need to be some ns timing variation for the debug memory bus driver.
